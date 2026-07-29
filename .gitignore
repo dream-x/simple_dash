@@ -20,6 +20,10 @@ data.json
 *.state.json
 dashboard_overrides.json
 dashboard_config.local.json
+dashboard_overrides.*.json
+configs/*.json
+!configs/*.example.json
+out/
 
 # Local PID files for `just dev` / `just stop-local`
 .pids/

@@ -9,6 +9,7 @@ Run from the project root:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
@@ -80,6 +81,7 @@ class TestResolveConfigData(unittest.TestCase):
             mock.patch.object(gd, "DEFAULT_CONFIG_PATH", self.tmp_path / "public.json"),
             mock.patch.object(gd, "DEFAULT_LOCAL_CONFIG_PATH", self.tmp_path / "local.json"),
             mock.patch.object(gd, "DEFAULT_OVERRIDES_PATH", self.tmp_path / "overrides.json"),
+            mock.patch.object(gd, "DEFAULT_PROFILE_CONFIG_DIR", self.tmp_path / "configs"),
         ]
         for p in self.patches:
             p.start()
@@ -90,10 +92,12 @@ class TestResolveConfigData(unittest.TestCase):
         self.tmp.cleanup()
 
     def write(self, name: str, data: dict) -> None:
-        (self.tmp_path / name).write_text(json.dumps(data), encoding="utf-8")
+        path = self.tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
 
-    def ns(self, config: str | None = None):
-        return mock.Mock(config=config)
+    def ns(self, config: str | None = None, profile: str = "", overrides: str | None = None):
+        return mock.Mock(config=config, profile=profile, overrides=overrides)
 
     def test_local_overwrites_public_subnets(self):
         self.write("public.json", {"subnets": ["10.0.0.0/24"], "services": [{"port": 80}]})
@@ -138,6 +142,46 @@ class TestResolveConfigData(unittest.TestCase):
     def test_explicit_missing_raises(self):
         with self.assertRaises(SystemExit):
             gd.resolve_config_data(self.ns(config=str(self.tmp_path / "nope.json")))
+
+    def test_profile_uses_profile_config_and_overrides(self):
+        self.write("public.json", {"subnets": ["10.0.0.0/24"]})
+        self.write("local.json", {"subnets": ["10.0.1.0/24"]})
+        self.write("configs/homelab.json", {"subnets": ["192.168.1.0/24"], "services": [{"port": 80}]})
+        self.write("dashboard_overrides.homelab.json", {"hosts": {"192.168.1.1": "Router"}})
+        data, source = gd.resolve_config_data(self.ns(profile="homelab"))
+        self.assertEqual(data["subnets"], ["192.168.1.0/24"])
+        self.assertEqual(data["hosts"], {"192.168.1.1": "Router"})
+        self.assertIn("configs/homelab.json", source)
+        self.assertIn("dashboard_overrides.homelab.json", source)
+
+    def test_explicit_config_with_profile_uses_profile_overrides(self):
+        custom = self.tmp_path / "custom.json"
+        custom.write_text(json.dumps({"subnets": ["172.16.0.0/24"]}), encoding="utf-8")
+        self.write("dashboard_overrides.homelab.json", {"hosts": {"172.16.0.1": "Router"}})
+        data, source = gd.resolve_config_data(self.ns(config=str(custom), profile="homelab"))
+        self.assertEqual(data["hosts"], {"172.16.0.1": "Router"})
+        self.assertIn("dashboard_overrides.homelab.json", source)
+
+    def test_profile_missing_config_raises(self):
+        with self.assertRaises(SystemExit):
+            gd.resolve_config_data(self.ns(profile="missing"))
+
+    def test_profile_rejects_path_traversal(self):
+        with self.assertRaises(SystemExit):
+            gd.resolve_config_data(self.ns(profile="../secret"))
+
+    def test_explicit_overrides_path_wins(self):
+        custom = self.tmp_path / "custom.json"
+        custom.write_text(json.dumps({"subnets": ["172.16.0.0/24"]}), encoding="utf-8")
+        explicit_overrides = self.tmp_path / "custom-overrides.json"
+        explicit_overrides.write_text(json.dumps({"hosts": {"172.16.0.2": "NAS"}}), encoding="utf-8")
+        self.write("overrides.json", {"hosts": {"172.16.0.1": "Router"}})
+        data, _ = gd.resolve_config_data(self.ns(config=str(custom), overrides=str(explicit_overrides)))
+        self.assertEqual(data["hosts"], {"172.16.0.2": "NAS"})
+
+    def test_config_read_error_is_clean(self):
+        with self.assertRaisesRegex(SystemExit, "Cannot read config"):
+            gd.load_json_config(self.tmp_path)
 
 
 class TestParseManualServicesDedup(unittest.TestCase):
@@ -205,8 +249,28 @@ class TestIsSafeExternalUrl(unittest.TestCase):
             self.assertTrue(gd.is_safe_external_url(url), url)
 
     def test_unsafe_schemes_and_relative(self):
-        for url in ("javascript:alert(1)", "JAVASCRIPT:x", "data:text/html,x", "/relative/path", "", "no-scheme"):
+        for url in (
+            "javascript:alert(1)",
+            "JAVASCRIPT://alert(1)",
+            "data:text/html,x",
+            "DATA://text/html",
+            "vbscript://run",
+            "/relative/path",
+            "",
+            "no-scheme",
+        ):
             self.assertFalse(gd.is_safe_external_url(url), url)
+
+
+class TestServiceFromDictValidation(unittest.TestCase):
+    def test_unsafe_url_rejected(self):
+        for url in ("javascript:alert(1)", "DATA://text/html"):
+            with self.subTest(url=url), self.assertRaises(SystemExit):
+                gd.service_from_dict({"port": 80, "url": url}, "src")
+
+    def test_template_url_accepted(self):
+        service = gd.service_from_dict({"port": 8443, "url": "https://{ip}:{port}"}, "src")
+        self.assertEqual(service.url, "https://{ip}:{port}")
 
 
 class TestManualFromDictValidation(unittest.TestCase):
@@ -255,6 +319,13 @@ class TestBoundedGather(unittest.TestCase):
             return x
 
         self.assertEqual(asyncio.run(gd.bounded_gather([], work, 4)), [])
+
+    def test_non_positive_worker_count_rejected(self):
+        async def work(x):
+            return x
+
+        with self.assertRaises(ValueError):
+            asyncio.run(gd.bounded_gather([1], work, 0))
 
     def test_concurrency_capped(self):
         max_active = 0
@@ -307,6 +378,35 @@ class TestParsePorts(unittest.TestCase):
 
     def test_whitespace_tolerated(self):
         self.assertEqual(gd.parse_ports(" 80 , 443 "), [80, 443])
+
+
+class TestCliValidators(unittest.TestCase):
+    def test_positive_int(self):
+        self.assertEqual(gd.positive_int("4"), 4)
+        for value in ("0", "-1", "nope"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                gd.positive_int(value)
+
+    def test_positive_float(self):
+        self.assertEqual(gd.positive_float("0.5"), 0.5)
+        for value in ("0", "-1", "nan", "inf", "nope"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                gd.positive_float(value)
+
+    def test_non_negative_int(self):
+        self.assertEqual(gd.non_negative_int("0"), 0)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            gd.non_negative_int("-1")
+
+    def test_host_discovery_modes(self):
+        self.assertEqual(gd.parse_host_discovery("ARP, icmp,arp"), "arp,icmp")
+        for value in ("", "none,arp", "bogus"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                gd.parse_host_discovery(value)
+
+    def test_invalid_subnet_has_clean_error(self):
+        with self.assertRaisesRegex(SystemExit, "Bad subnet"):
+            gd.parse_subnet("not-a-subnet")
 
 
 class TestParseHttpResponse(unittest.TestCase):

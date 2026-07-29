@@ -40,6 +40,18 @@ just validate
 just dev
 ```
 
+Для отдельных окружений держите приватные конфиги в `configs/` и задавайте `PROFILE`:
+
+```bash
+mkdir -p configs
+cp dashboard_config.json configs/homelab.json
+cp dashboard_config.json configs/internal.json
+cp dashboard_config.json configs/external.json
+PROFILE=homelab just dev
+PROFILE=internal just generate
+PROFILE=external just generate
+```
+
 Открыть:
 
 ```text
@@ -48,9 +60,11 @@ http://localhost:8080
 
 Исходные файлы:
 
-- `.env` — runtime-параметры (подсети, порт UI, discovery, concurrency);
-- `dashboard_config.local.json` — приватная локальная настройка (subnets, manual, bookmarks, hosts);
-- `dashboard_config.json` — безопасный публичный пример для git.
+- `.env` — runtime-параметры (подсети, порт UI, discovery, concurrency, активный `PROFILE`);
+- `dashboard_config.local.json` — приватная локальная настройка для дефолтного запуска без профиля;
+- `configs/<profile>.json` — основной конфиг именованного профиля, например `homelab`, `internal` или `external`;
+- `dashboard_config.json` — безопасный публичный пример для git;
+- `dashboard_overrides.json` / `dashboard_overrides.<profile>.json` — overlay найденных хостов, который пишут snapshot-команды.
 
 ---
 
@@ -63,17 +77,20 @@ just --list
 | Команда | Что делает |
 |---|---|
 | `just dev` | watcher + локальный HTTP-сервер |
-| `just generate` | один проход → `index.html` + `data.json` |
+| `just generate` | один проход → активный output `index.html` + `data.json` |
 | `just watch` | пересканирование каждые `SCAN_INTERVAL` секунд, без перезаписи если ничего не поменялось |
 | `just serve` | поднять HTTP-сервер для уже сгенерированных файлов (без шумных BrokenPipe) |
 | `just stop-local` | остановить локальные процессы по PID-файлам в `.pids/` |
-| `just validate` | py_compile + JSON-валидация конфигов |
+| `just validate` | компиляция Python, проверка `docker-entrypoint.sh` и JSON-валидация активных конфига/overlay/catalog/Postman |
 | `just test` | запустить unit-тесты (`unittest` из стандартной библиотеки, без зависимостей) |
-| `just clean` | удалить `index.html`, `data.json`, `*.state.json` |
+| `just postman-test` | запустить Postman-коллекцию против работающего дашборда через Newman |
+| `just clean` | удалить активный output `index.html`, `data.json`, `*.state.json` |
 | `just scan-host 192.168.1.10` | скан одного хоста с catalog-портами |
-| `just snapshot` | сохранить найденное в `dashboard_overrides.json` |
-| `just snapshot-host 192.168.1.10` | snapshot одного хоста |
+| `just snapshot` | сохранить найденное в активный overlay |
+| `just snapshot-host 192.168.1.10` | snapshot одного хоста в активный overlay |
 | `just docker-up` / `docker-down` / `docker-logs` / `docker-restart` / `docker-shell` | Docker-обёртки |
+
+Задайте `PROFILE` на любой Just-команде, чтобы выбрать окружение. Например, `PROFILE=homelab just dev` читает `configs/homelab.json`, накладывает `dashboard_overrides.homelab.json` и пишет локальный результат в `out/homelab/index.html`, рядом с `data.json`. `PROFILE=internal ...` и `PROFILE=external ...` работают так же. Без `PROFILE` команды по-прежнему используют `dashboard_config.json` + `dashboard_config.local.json` + `dashboard_overrides.json` и пишут `index.html`/`data.json` в корень проекта.
 
 Доп. порты/диапазоны передаются через `PORTS`:
 
@@ -99,14 +116,22 @@ PORTS="8000-9000,32400" just snapshot-host 192.168.1.152
 | `HOST_DISCOVERY` | `arp` | `none`, `arp`, `icmp`, `arp,icmp` |
 | `CONCURRENCY` / `PORT_CONCURRENCY` / `DISCOVERY_CONCURRENCY` | `64` / `512` / `128` | параллелизм |
 | `*_TIMEOUT` (`PORT`, `SERVICE`, `DNS`, `NETBIOS`, `ARP`, `DISCOVERY`) | секунды | таймауты |
-| `CONFIG` | пусто | явный путь к конфигу; пусто = auto |
+| `PROFILE` | пусто | именованное окружение; например `homelab` даёт `configs/homelab.json`, `dashboard_overrides.homelab.json` и локальный output `out/homelab/` |
+| `CONFIG` | пусто | явный путь к конфигу; с `PROFILE` заменяет дефолтный primary config `configs/<profile>.json` |
+| `OVERRIDES` | auto | путь к overlay для Just; по умолчанию `dashboard_overrides.json` или `dashboard_overrides.<profile>.json` |
+| `OUTPUT_DIR` / `OUTPUT` | `.` / `index.html` или `out/<profile>/` / `out/<profile>/index.html` | локальная директория/файл; явный `OUTPUT` также задаёт родительскую директорию для `serve` и `clean` |
+| `SNAPSHOT_OUTPUT` | как `OVERRIDES` | куда `just snapshot*` пишет overlay найденных хостов |
 | `EXTRA_ARGS` | пусто | дополнительные raw CLI-аргументы для `generate_dashboard.py` |
+| `NEWMAN` | `newman` | исполняемый файл Newman для `just postman-test` |
+| `POSTMAN_BASE_URL` | `http://127.0.0.1:<HTTP_PORT>` | URL дашборда для Postman-коллекции |
+
+Значения concurrency и таймаутов должны быть положительными. `--watch-interval` не может быть отрицательным (`0` означает один проход), а `HOST_DISCOVERY` отклоняет неизвестные режимы и сочетание `none` с другим режимом.
 
 ---
 
 ## Конфигурация
 
-Три источника, мердж в строгой последовательности:
+Без профиля три источника мерджатся в строгой последовательности:
 
 ```text
 dashboard_config.json          публичный пример, в git
@@ -121,7 +146,29 @@ dashboard_overrides.json       снимок обнаруженных хосто�
 - `.local.json` **перезаписывает** `subnets` публичного `.json`;
 - `dashboard_overrides.json` **никогда не перезаписывает** `subnets` (это снимок данных, не источник конфига).
 
-С `--config <path>` мердж: `<path> ← dashboard_overrides.json`.
+С `PROFILE=homelab` или `--profile homelab` именованный профиль заменяет дефолтную пару primary/local:
+
+```text
+configs/homelab.json           основной конфиг профиля
+  ⬇ overlay (snapshot)
+dashboard_overrides.homelab.json
+```
+
+Just по умолчанию пишет локальный результат профиля в `out/homelab/index.html` и `out/homelab/data.json`. Для `PROFILE=internal` и `PROFILE=external` используется та же схема.
+
+CLI-флаги напрямую:
+
+- `--profile NAME` по умолчанию берёт primary config из `configs/NAME.json`, overlay — из `dashboard_overrides.NAME.json`; в имени разрешены буквы, цифры, точки, дефисы и подчёркивания;
+- `--config PATH` задаёт явный primary config; с `--profile` профильный overlay продолжает применяться, если не задан `--overrides`;
+- `--overrides PATH` задаёт явный путь к overlay.
+
+Для прямого CLI передавайте `--output`, если нужен тот же layout результата, что у Just:
+
+```bash
+python3 generate_dashboard.py --profile homelab --output out/homelab/index.html
+python3 generate_dashboard.py --profile internal --output out/internal/index.html
+python3 generate_dashboard.py --profile external --config configs/external.json --overrides dashboard_overrides.external.json --output out/external/index.html
+```
 
 ### Подсети, сервисы, ручные ссылки
 
@@ -174,7 +221,7 @@ dashboard_overrides.json       снимок обнаруженных хосто�
 | `tags` | массив тегов для фильтрации |
 | `favicon` | пробовать favicon сервиса |
 
-URL в `manual_services` и `bookmarks` валидируется: разрешены `http://`, `https://`, `mailto:`, `tel:` и любые `<scheme>://...`. `javascript:`/`data:` отклоняются.
+URL-поля в `services`, `manual_services` и `bookmarks` валидируются: разрешены `http://`, `https://`, `mailto:`, `tel:` и кастомные ссылки `<scheme>://...`. Потенциально исполняемые схемы `javascript:`, `data:` и `vbscript:` отклоняются без учёта регистра.
 
 `duplicates` помечают один физический девайс с разными IP — на карточках появляется бейдж `duplicate: <name>`.
 
@@ -186,7 +233,7 @@ just snapshot-host 192.168.1.152       # один хост
 PORTS="8000-9000" just snapshot-host 192.168.1.152
 ```
 
-Создаёт/обновляет `dashboard_overrides.json` — список найденных хостов и их сервисов. Файл можно править руками: имена, группы, иконки, protocol/url, tags, favicon. На следующем запуске он подмешивается поверх активного конфига.
+Создаёт/обновляет активный overlay (`dashboard_overrides.json` или `dashboard_overrides.<profile>.json` при `PROFILE`) — список найденных хостов и их сервисов. Файл можно править руками: имена, группы, иконки, protocol/url, tags, favicon. На следующем запуске он подмешивается поверх активного конфига.
 
 ### Каталог известных портов
 
@@ -217,9 +264,11 @@ just docker-restart  # restart
 just docker-shell    # sh внутри контейнера
 ```
 
-Volume `./data:/data` хранит runtime-конфиг. При первом запуске контейнер копирует `dashboard_config.json` и `ports_catalog.json` в `/data/`, дальше можно править их там же.
+Volume `./data:/data` хранит runtime-конфиг. При первом запуске без `PROFILE` контейнер копирует `dashboard_config.json` и `ports_catalog.json` в `/data/`; если есть `/data/dashboard_overrides.json`, он используется как overlay, а результат пишется в `/data/index.html` плюс `/data/data.json`.
 
-`docker-entrypoint.sh` форвардит env-переменные в `generate_dashboard.py` как CLI-флаги (`DISCOVER_PORTS`, `PORTS`, `HOST_DISCOVERY`, concurrency, timeouts, `EXTRA_ARGS`).
+Docker также принимает один активный `PROFILE` на контейнер. `PROFILE=homelab just docker-up` читает `/data/configs/homelab.json`, накладывает `/data/dashboard_overrides.homelab.json` и пишет `/data/index.html` плюс `/data/data.json`. Для `PROFILE=internal ...` или `PROFILE=external ...` используйте отдельные порты/контейнеры, если эти дашборды нужны одновременно.
+
+`docker-entrypoint.sh` форвардит env-переменные в `generate_dashboard.py` как CLI-флаги (`PROFILE`, `CONFIG`, `OVERRIDES`, `DISCOVER_PORTS`, `PORTS`, `HOST_DISCOVERY`, concurrency, timeouts, `EXTRA_ARGS`). Структурированные значения остаются едиными аргументами, поэтому пути и списки через запятую могут содержать пробелы; только `EXTRA_ARGS` намеренно разбивается на несколько флагов.
 
 ---
 
@@ -232,6 +281,24 @@ http://localhost:8080/data.json
 ```
 
 Содержит подсети, порты, найденные хосты, сервисы, статусы, HTTP-коды, fingerprint, manual services, bookmarks, группы, duplicates.
+
+---
+
+## Postman / Newman
+
+Импортируйте `postman/simple-dash.postman_collection.json` и `postman/local.postman_environment.json` в Postman, выберите окружение **Simple Dash local** и запустите коллекцию. Если дашборд работает не на `http://127.0.0.1:8080`, измените переменную окружения `baseUrl`.
+
+Для воспроизводимого запуска из CLI один раз установите Newman (`npm install -g newman`), запустите дашборд в одном терминале, а коллекцию — в другом:
+
+```bash
+just dev
+
+# В другом терминале
+just postman-test
+POSTMAN_BASE_URL=http://127.0.0.1:8090 just postman-test
+```
+
+Коллекция проверяет `/`, `/data.json` и `/assets/simple-dash-logo.svg`: HTTP-статус и Content-Type, верхнеуровневый контракт JSON, поля записей хостов и отсутствие исполняемых URL-схем.
 
 ---
 
@@ -258,6 +325,9 @@ No changes: 10 host(s), 17 discovered. Output was not rewritten
 generate_dashboard.py    основной генератор
 serve_dashboard.py       тихий static-сервер без BrokenPipe tracebacks
 dashboard_config.json    публичный пример конфига
+configs/                 приватные именованные профили, например homelab/internal/external
+dashboard_overrides*.json overlay найденных хостов
+out/                     локальный output профилей (`out/<profile>/index.html`)
 ports_catalog.json       каталог известных homelab-портов
 docker-compose.yml       Docker
 docker-entrypoint.sh     watcher + serve_dashboard.py внутри контейнера
@@ -265,12 +335,13 @@ Dockerfile
 Justfile                 task runner, грузит .env
 .env.example             template runtime-переменных
 tests/                   unit-тесты (unittest из стандартной библиотеки)
+postman/                Postman-коллекция и локальное окружение
 .github/workflows/       CI и публикация Docker-образа
 .pi/skills/              project skills для агентов
 AGENTS.md                инструкции агентам
 ```
 
-Не коммитятся: `.env`, `dashboard_config.local.json`, `dashboard_overrides.json`, `index.html`, `data.json`, `*.state.json`, `.pids/`, `__pycache__/`.
+Не коммитятся: `.env`, `dashboard_config.local.json`, `configs/*.json`, `dashboard_overrides.json`, `dashboard_overrides.*.json`, `index.html`, `data.json`, `out/`, `*.state.json`, `.pids/`, `__pycache__/`.
 
 ---
 
@@ -292,7 +363,7 @@ Ping не используется как индикатор статуса в U
 
 **На машине больше портов чем нашлось** → полный скан конкретного IP: `PORTS="1-65535" just scan-host 192.168.1.152`. Если результат нравится — `just snapshot-host 192.168.1.152`.
 
-**Docker не видит конфиг** → конфиг лежит в volume `./data:/data`, файл `./data/dashboard_config.json`. Если его нет, контейнер скопирует дефолт из образа при следующем рестарте.
+**Docker не видит конфиг** → Docker без профиля использует `./data/dashboard_config.json`; `PROFILE=homelab` использует `./data/configs/homelab.json` и всё равно пишет `./data/index.html`. Если no-profile конфиг отсутствует, контейнер копирует дефолт из образа при следующем рестарте; профильные конфиги приватные, создавайте их в `./data/configs/`.
 
 ---
 

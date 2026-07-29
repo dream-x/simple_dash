@@ -46,6 +46,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -61,7 +62,9 @@ DEFAULT_SUBNET = ipaddress.ip_network("192.168.1.0/24", strict=False)
 DEFAULT_CONFIG_PATH = Path("dashboard_config.json")
 DEFAULT_LOCAL_CONFIG_PATH = Path("dashboard_config.local.json")
 DEFAULT_OVERRIDES_PATH = Path("dashboard_overrides.json")
+DEFAULT_PROFILE_CONFIG_DIR = Path("configs")
 DEFAULT_PORTS_CATALOG_PATH = Path("ports_catalog.json")
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 SIMPLE_DASH_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 72" role="img" aria-labelledby="title desc">
   <title id="title">Simple Dash</title>
@@ -282,6 +285,8 @@ def service_from_dict(raw: dict[str, Any], source: str) -> Service:
     url = str(raw.get("url") or "").strip()
     if protocol and protocol not in {"http", "https"}:
         raise SystemExit(f"Bad protocol for port {port} in {source}: {protocol!r}. Use http/https or leave it empty")
+    if url and not is_safe_external_url(url):
+        raise SystemExit(f"Service URL for port {port} in {source} has unsupported scheme: {url[:60]!r}")
     return Service(
         port=port,
         name=name,
@@ -348,10 +353,20 @@ def parse_groups(raw: Any) -> dict[str, str]:
 
 
 SAFE_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
+BLOCKED_URL_SCHEMES = {"data", "javascript", "vbscript"}
 
 
 def is_safe_external_url(url: str) -> bool:
-    if url.startswith(("http://", "https://", "mailto:", "tel:")):
+    url = url.strip()
+    scheme_match = re.match(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):", url)
+    if not scheme_match:
+        return False
+    scheme = scheme_match.group(1).lower()
+    if scheme in BLOCKED_URL_SCHEMES:
+        return False
+    if scheme in {"http", "https"}:
+        return url[len(scheme) + 1 :].startswith("//")
+    if scheme in {"mailto", "tel"}:
         return True
     return bool(SAFE_URL_SCHEME_RE.match(url))
 
@@ -469,9 +484,35 @@ def load_json_config(path: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise SystemExit(f"Bad JSON in {path}: {exc}") from None
+    except OSError as exc:
+        raise SystemExit(f"Cannot read config {path}: {exc}") from None
     if not isinstance(data, dict):
         raise SystemExit(f"Bad config in {path}: top-level JSON value must be an object")
     return data
+
+def profile_name(args: argparse.Namespace) -> str:
+    profile = str(getattr(args, "profile", "") or "").strip()
+    if profile and not PROFILE_NAME_RE.fullmatch(profile):
+        raise SystemExit("Bad profile name. Use only letters, numbers, dots, dashes, and underscores")
+    return profile
+
+
+def profile_config_path(profile: str) -> Path:
+    return DEFAULT_PROFILE_CONFIG_DIR / f"{profile}.json"
+
+
+def profile_overrides_path(profile: str) -> Path:
+    return DEFAULT_PROFILE_CONFIG_DIR.parent / f"dashboard_overrides.{profile}.json"
+
+
+def resolve_overrides_path(args: argparse.Namespace) -> Path:
+    explicit = getattr(args, "overrides", None)
+    if explicit is not None:
+        return Path(explicit)
+    profile = profile_name(args)
+    if profile:
+        return profile_overrides_path(profile)
+    return DEFAULT_OVERRIDES_PATH
 
 
 def parse_duplicate_groups(raw: Any) -> list[DuplicateGroup]:
@@ -565,12 +606,15 @@ def build_config_from_dict(data: dict[str, Any], source: str) -> DashboardConfig
 
 
 def resolve_config_data(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
-    """Merge config sources in priority order: public ← local ← overrides.
+    """Merge config sources in priority order.
 
-    With --config, only the explicit file is used as the primary source; the
-    overrides snapshot is still layered on top unless --config points at it.
+    Default mode uses public ← local ← overrides. Profile mode uses
+    configs/<profile>.json ← dashboard_overrides.<profile>.json. With
+    --config, the explicit config is the primary source; --profile still
+    selects the default overlay path unless --overrides is provided.
     """
-    overrides_path = DEFAULT_OVERRIDES_PATH
+    overrides_path = resolve_overrides_path(args)
+    profile = profile_name(args)
 
     if args.config is not None:
         primary = Path(args.config)
@@ -579,6 +623,17 @@ def resolve_config_data(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
         data = load_json_config(primary)
         sources = [str(primary)]
         if primary.resolve() != overrides_path.resolve() and overrides_path.exists():
+            data = merge_config_dicts(data, load_json_config(overrides_path), preserve_subnets=True)
+            sources.append(str(overrides_path))
+        return data, " ← ".join(sources)
+
+    if profile:
+        primary = profile_config_path(profile)
+        if not primary.exists():
+            raise SystemExit(f"Profile config not found: {primary}")
+        data = load_json_config(primary)
+        sources = [str(primary)]
+        if overrides_path.exists():
             data = merge_config_dicts(data, load_json_config(overrides_path), preserve_subnets=True)
             sources.append(str(overrides_path))
         return data, " ← ".join(sources)
@@ -616,18 +671,60 @@ def parse_ports(value: str) -> list[int]:
     return sorted(set(ports))
 
 
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}") from None
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return parsed
+
+
+def positive_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive number, got {value!r}") from None
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive number, got {value!r}")
+    return parsed
+
+
+def non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}") from None
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
+    return parsed
+
+
+def parse_host_discovery(value: str) -> str:
+    modes = tuple(dict.fromkeys(item.strip().lower() for item in value.split(",") if item.strip()))
+    if not modes or any(mode not in {"none", "arp", "icmp"} for mode in modes):
+        raise argparse.ArgumentTypeError("expected one of: none, arp, icmp, arp,icmp")
+    if "none" in modes and len(modes) > 1:
+        raise argparse.ArgumentTypeError("host discovery mode 'none' cannot be combined with other modes")
+    return ",".join(modes)
+
+
 def parse_subnet(value: str | None) -> ipaddress.IPv4Network:
     if not value:
         return DEFAULT_SUBNET
     value = value.strip()
-    if value.isdigit():
-        third_octet = int(value)
-        if not 0 <= third_octet <= 255:
-            raise SystemExit("Subnet shorthand must be 0..255")
-        return ipaddress.ip_network(f"192.168.{third_octet}.0/24", strict=False)
-    if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", value):
-        return ipaddress.ip_network(f"{value}.0/24", strict=False)
-    return ipaddress.ip_network(value, strict=False)
+    try:
+        if value.isdigit():
+            third_octet = int(value)
+            if not 0 <= third_octet <= 255:
+                raise SystemExit("Subnet shorthand must be 0..255")
+            return ipaddress.ip_network(f"192.168.{third_octet}.0/24", strict=False)
+        if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", value):
+            return ipaddress.ip_network(f"{value}.0/24", strict=False)
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError as exc:
+        raise SystemExit(f"Bad subnet {value!r}: {exc}") from None
 
 
 def parse_subnet_values(values: Iterable[str] | None) -> list[ipaddress.IPv4Network]:
@@ -662,6 +759,8 @@ async def bounded_gather(items: list, work_fn, num_workers: int) -> list:
     Uses a queue + worker pool so memory stays O(num_workers) live coroutines
     even for very large inputs (e.g. /16 subnets in ICMP discovery).
     """
+    if num_workers <= 0:
+        raise ValueError("num_workers must be positive")
     if not items:
         return []
     queue: asyncio.Queue[tuple[int, Any]] = asyncio.Queue()
@@ -1735,7 +1834,7 @@ def load_ports_catalog(path: Path) -> dict[int, Service]:
 
 def load_runtime_config(args: argparse.Namespace) -> tuple[DashboardConfig, list[int]]:
     data, source_label = resolve_config_data(args)
-    if not data and args.config is None:
+    if not data and args.config is None and not profile_name(args):
         config = empty_config()
     else:
         config = build_config_from_dict(data, source_label)
@@ -1846,20 +1945,22 @@ def main() -> None:
     parser.add_argument("subnet", nargs="?", help="CIDR subnet(s). Examples: 192.168.1.0/24, 192.168.1, 1, or comma-separated list. Defaults to config subnets or 192.168.1.0/24")
     parser.add_argument("--output", "-o", default="index.html", help="HTML file to write")
     parser.add_argument("--config", help="JSON config. Defaults to ./dashboard_config.local.json if it exists, otherwise ./dashboard_config.json")
+    parser.add_argument("--profile", default="", help="Named environment profile (letters, numbers, dots, dashes, underscores). Selects configs/<profile>.json and dashboard_overrides.<profile>.json unless overridden")
+    parser.add_argument("--overrides", default=None, help="Overlay config path. Defaults to dashboard_overrides.json, or dashboard_overrides.<profile>.json with --profile")
     parser.add_argument("--ports", type=parse_ports, default=None, help="Extra comma-separated ports/ranges to probe in addition to configured services. Example: 1883,32400,9000-9010")
     parser.add_argument("--discover-ports", choices=("none", "common"), default="common", help="Port discovery profile. common loads known homelab ports from --ports-catalog; none scans only config/--ports")
     parser.add_argument("--ports-catalog", default=str(DEFAULT_PORTS_CATALOG_PATH), help="JSON catalog with known homelab ports for --discover-ports common")
-    parser.add_argument("--host-discovery", default="arp", help="Include hosts without open scanned ports. Modes: none, arp, icmp, arp,icmp")
-    parser.add_argument("--discovery-concurrency", type=int, default=128, help="Parallelism for host discovery probes")
-    parser.add_argument("--discovery-timeout", type=float, default=0.6, help="Timeout for ICMP host discovery")
-    parser.add_argument("--concurrency", type=int, default=64, help="Number of hosts scanned in parallel")
-    parser.add_argument("--port-concurrency", type=int, default=512, help="Global limit for simultaneous TCP connect attempts")
-    parser.add_argument("--port-timeout", type=float, default=0.35)
-    parser.add_argument("--service-timeout", type=float, default=1.2, help="Timeout for app fingerprinting: HTTP title/server and TCP banners")
-    parser.add_argument("--dns-timeout", type=float, default=0.5)
-    parser.add_argument("--netbios-timeout", type=float, default=0.45)
-    parser.add_argument("--arp-timeout", type=float, default=0.4)
-    parser.add_argument("--watch-interval", type=int, default=0, help="Regenerate every N seconds. 0 = run once")
+    parser.add_argument("--host-discovery", type=parse_host_discovery, default="arp", help="Include hosts without open scanned ports. Modes: none, arp, icmp, arp,icmp; none cannot be combined")
+    parser.add_argument("--discovery-concurrency", type=positive_int, default=128, help="Positive parallelism for host discovery probes")
+    parser.add_argument("--discovery-timeout", type=positive_float, default=0.6, help="Positive timeout for ICMP host discovery")
+    parser.add_argument("--concurrency", type=positive_int, default=64, help="Positive number of hosts scanned in parallel")
+    parser.add_argument("--port-concurrency", type=positive_int, default=512, help="Positive global limit for simultaneous TCP connect attempts")
+    parser.add_argument("--port-timeout", type=positive_float, default=0.35, help="Positive TCP connect timeout")
+    parser.add_argument("--service-timeout", type=positive_float, default=1.2, help="Positive timeout for app fingerprinting: HTTP title/server and TCP banners")
+    parser.add_argument("--dns-timeout", type=positive_float, default=0.5, help="Positive reverse DNS timeout")
+    parser.add_argument("--netbios-timeout", type=positive_float, default=0.45, help="Positive NetBIOS lookup timeout")
+    parser.add_argument("--arp-timeout", type=positive_float, default=0.4, help="Positive ARP lookup timeout")
+    parser.add_argument("--watch-interval", type=non_negative_int, default=0, help="Non-negative regeneration interval in seconds. 0 = run once")
     parser.add_argument("--snapshot-output", default="", help="Write editable discovered overrides JSON, e.g. dashboard_overrides.json")
     parser.add_argument("--pid-file", default="", help="Write own PID to this file while running; remove on exit")
     args = parser.parse_args()

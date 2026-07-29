@@ -8,6 +8,9 @@ services:
       SUBNETS: ${SUBNETS:-192.168.1.0/24}
       SCAN_INTERVAL: ${SCAN_INTERVAL:-60}
       PORT: ${PORT:-8080}
+      PROFILE: ${PROFILE:-}
+      CONFIG: ${CONFIG:-}
+      OVERRIDES: ${OVERRIDES:-}
       DISCOVER_PORTS: ${DISCOVER_PORTS:-common}
       PORTS: ${PORTS:-}
       HOST_DISCOVERY: ${HOST_DISCOVERY:-arp}

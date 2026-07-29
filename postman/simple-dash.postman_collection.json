@@ -1,0 +1,139 @@
+{
+  "info": {
+    "_postman_id": "734f679c-4c02-4be8-b165-556e926f9fa7",
+    "name": "Simple Dash API smoke tests",
+    "description": "Smoke tests for the generated dashboard, JSON API, and static assets.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Dashboard HTML",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status is 200\", function () {",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"Response is HTML\", function () {",
+              "  pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.include(\"text/html\");",
+              "  pm.expect(pm.response.text()).to.include(\"Simple Dash\");",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "text/html"
+          }
+        ],
+        "url": "{{baseUrl}}/",
+        "description": "Checks that the generated dashboard shell is available."
+      }
+    },
+    {
+      "name": "Dashboard JSON API",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status is 200\", function () {",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"Response is JSON\", function () {",
+              "  pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.include(\"application/json\");",
+              "});",
+              "",
+              "const body = pm.response.json();",
+              "pm.test(\"Top-level API schema is present\", function () {",
+              "  pm.expect(body).to.be.an(\"object\");",
+              "  [\"subnets\", \"ports\", \"hosts\", \"manual_services\", \"bookmarks\", \"duplicates\"].forEach(function (key) {",
+              "    pm.expect(body[key], key).to.be.an(\"array\");",
+              "  });",
+              "  pm.expect(body.groups).to.be.an(\"object\");",
+              "  pm.expect(body.services).to.be.an(\"object\");",
+              "  pm.expect(body.generated).to.be.a(\"string\");",
+              "});",
+              "",
+              "pm.test(\"Host records have stable fields\", function () {",
+              "  body.hosts.forEach(function (host) {",
+              "    pm.expect(host.ip).to.be.a(\"string\").and.not.empty;",
+              "    pm.expect(host.open_ports).to.be.an(\"array\");",
+              "  });",
+              "});",
+              "",
+              "pm.test(\"Generated links exclude executable schemes\", function () {",
+              "  const serviceLinks = Object.keys(body.services).map(function (port) { return body.services[port].url; });",
+              "  const manualLinks = body.manual_services.map(function (item) { return item.url; });",
+              "  const bookmarkLinks = body.bookmarks.map(function (item) { return item.url; });",
+              "  serviceLinks.concat(manualLinks, bookmarkLinks).filter(Boolean).forEach(function (url) {",
+              "    pm.expect(url).not.to.match(/^(javascript|data|vbscript):/i);",
+              "  });",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "application/json"
+          }
+        ],
+        "url": "{{baseUrl}}/data.json",
+        "description": "Checks the public JSON representation generated beside index.html."
+      }
+    },
+    {
+      "name": "Logo asset",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status is 200\", function () {",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"Response is SVG\", function () {",
+              "  pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.include(\"image/svg+xml\");",
+              "  pm.expect(pm.response.text()).to.include(\"<svg\");",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "image/svg+xml"
+          }
+        ],
+        "url": "{{baseUrl}}/assets/simple-dash-logo.svg",
+        "description": "Checks that generated static assets are served from the same output directory."
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8080",
+      "type": "string"
+    }
+  ]
+}

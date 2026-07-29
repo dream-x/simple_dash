@@ -25,8 +25,11 @@ jobs:
       - name: Validate Python and JSON
         run: |
           python -m py_compile generate_dashboard.py serve_dashboard.py
+          sh -n docker-entrypoint.sh
           python -m json.tool dashboard_config.json >/dev/null
           python -m json.tool ports_catalog.json >/dev/null
+          python -m json.tool postman/simple-dash.postman_collection.json >/dev/null
+          python -m json.tool postman/local.postman_environment.json >/dev/null
 
       - name: Run unit tests
         run: python -m unittest discover tests -v
