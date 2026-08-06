@@ -22,11 +22,27 @@
 - fingerprint сервисов: HTTP status, `<title>`, `Server`/`X-Powered-By`, TCP banner, reverse DNS, NetBIOS;
 - автоопределение Home Assistant, Grafana, Prometheus, Portainer, Proxmox, OpenWrt, MikroTik, TrueNAS, Jellyfin, Plex, Pi-hole, AdGuard и др.;
 - favicons и иконки на карточках;
-- 4 режима отображения: Machines / Subnets / Groups / Table, единый поиск по всем;
+- операторский command center со scope-фильтрами attention, machines, services и links и структурированным поиском;
 - duplicate groups: один физический девайс с разными IP в разных VLAN;
 - snapshot обнаруженных хостов в редактируемый `dashboard_overrides.json`;
 - watch-режим переписывает файлы только при изменениях;
 - Docker + healthcheck.
+
+## Command center
+
+Сгенерированный дашборд открывает **Attention**, если какой-либо probe требует внимания; иначе открывается **All**. Левая панель показывает состояние сети и позволяет перейти к подсети. У машин, требующих проверки, строка показывает число alerts и янтарный индикатор узла; машины раскрываются на месте, а строки сервисов и bookmarks сразу открывают целевой адрес.
+
+Поиск принимает свободный текст и структурированные токены:
+
+```text
+type:machine | service | link
+status:online | auth | offline | error | unknown
+subnet:192.168.140.0/24
+port:22 | 443 | 8123
+tag:infrastructure | media
+```
+
+Scope-кнопки переключают тип результата, готовые запросы запускают частые проверки. Без запроса scope **All** показывает первые 24 строки, а **Load all results** раскрывает остальные. `/` или `Cmd/Ctrl+K` переводит фокус в командную строку, `Esc` очищает её, `Enter` открывает первый видимый результат. Ссылка `data.json` в шапке отдаёт тот же сгенерированный инвентарь в JSON.
 
 ---
 
@@ -223,6 +239,8 @@ python3 generate_dashboard.py --profile external --config configs/external.json 
 
 URL-поля в `services`, `manual_services` и `bookmarks` валидируются: разрешены `http://`, `https://`, `mailto:`, `tel:` и кастомные ссылки `<scheme>://...`. Потенциально исполняемые схемы `javascript:`, `data:` и `vbscript:` отклоняются без учёта регистра.
 
+Встроенные значения по умолчанию уже покрывают частые порты (22, 80, 443, 3000, 5000, 8000, 8080, 8123, 8443, 9000, 9090), поэтому в `services` достаточно перечислить только то, что нужно добавить, переименовать или перегруппировать — поставляемый `dashboard_config.json` намеренно минимален.
+
 `duplicates` помечают один физический девайс с разными IP — на карточках появляется бейдж `duplicate: <name>`.
 
 ### Снапшот
@@ -241,14 +259,15 @@ PORTS="8000-9000" just snapshot-host 192.168.1.152
 
 ---
 
-## Режимы отображения
+## Scope-фильтры результатов
 
-- **Machines** (по умолчанию) — каждая физическая машина отдельным блоком, по клику раскрываются hostname, IP, MAC, ports и сервисы;
-- **Subnets** — блоки подсетей, внутри каждого — машины;
-- **Groups** — Homer-like по категориям (Infrastructure, Web, Apps, Monitoring и т.д.);
-- **Table** — детальная таблица для диагностики.
+- **Attention** — probes и машины, требующие внимания: сбои, auth-заглушки, медленные ответы; дашборд открывается здесь, когда есть что проверить;
+- **All** — машины, сервисы и ссылки одним списком;
+- **Machines** — каждая физическая машина раскрываемой строкой: hostname, IP, MAC, ports, сервисы;
+- **Services** — каждый найденный и ручной сервис кликабельной строкой;
+- **Links** — bookmarks из конфига.
 
-Поиск работает во всех режимах: IP, hostname, MAC, порт, сервис, fingerprint, группа, duplicate group.
+Поиск работает во всех scope: IP, hostname, MAC, порт, сервис, fingerprint, группа, duplicate group — плюс структурированные токены из раздела Command center.
 
 ---
 

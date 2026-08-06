@@ -9,15 +9,17 @@ python := env_var_or_default("PYTHON", "python3")
 app := env_var_or_default("APP", "simple-dash")
 profile := env_var_or_default("PROFILE", "")
 config := env_var_or_default("CONFIG", "")
-default_config_for_validate := if profile == "" { "dashboard_config.json" } else { "configs/" + profile + ".json" }
-config_for_validate := if config == "" { default_config_for_validate } else { config }
+config_for_validate := if config != "" { config } else if profile != "" { "configs/" + profile + ".json" } else { "dashboard_config.json" }
 profile_arg := if profile == "" { "" } else { " --profile " + quote(profile) }
 config_arg := if config == "" { "" } else { " --config " + quote(config) }
 default_output_dir := if profile == "" { "." } else { "out/" + profile }
 raw_output_dir := env_var_or_default("OUTPUT_DIR", "")
 raw_output := env_var_or_default("OUTPUT", "")
 explicit_output_dir := if raw_output == "" { "" } else { parent_directory(raw_output) }
-output_dir := if raw_output != "" { if explicit_output_dir == "" { "." } else { explicit_output_dir } } else { if raw_output_dir == "" { default_output_dir } else { if profile == "" { raw_output_dir } else { if raw_output_dir == "." { default_output_dir } else { raw_output_dir } } } }
+
+# OUTPUT wins; otherwise OUTPUT_DIR, except that with PROFILE set "." keeps the
+# per-profile default (out/<profile>) so profiles never overwrite each other.
+output_dir := if raw_output != "" { if explicit_output_dir == "" { "." } else { explicit_output_dir } } else if raw_output_dir == "" { default_output_dir } else if profile == "" { raw_output_dir } else if raw_output_dir == "." { default_output_dir } else { raw_output_dir }
 output := if raw_output == "" { output_dir + "/index.html" } else { raw_output }
 http_port := env_var_or_default("HTTP_PORT", "8080")
 scan_interval := env_var_or_default("SCAN_INTERVAL", "60")
@@ -37,7 +39,10 @@ default_overrides := if profile == "" { "dashboard_overrides.json" } else { "das
 raw_overrides := env_var_or_default("OVERRIDES", "")
 overrides := if raw_overrides == "" { default_overrides } else { raw_overrides }
 raw_snapshot_output := env_var_or_default("SNAPSHOT_OUTPUT", "")
-snapshot_output := if raw_snapshot_output == "" { overrides } else { if profile == "" { raw_snapshot_output } else { if raw_snapshot_output == "dashboard_overrides.json" { overrides } else { raw_snapshot_output } } }
+
+# SNAPSHOT_OUTPUT wins, except that with PROFILE set the profile-less default
+# name keeps the per-profile overrides path instead of mixing profiles.
+snapshot_output := if raw_snapshot_output == "" { overrides } else if profile == "" { raw_snapshot_output } else if raw_snapshot_output == "dashboard_overrides.json" { overrides } else { raw_snapshot_output }
 pid_dir := env_var_or_default("PID_DIR", ".pids")
 scanner_pid_file := pid_dir + "/scanner.pid"
 server_pid_file := pid_dir + "/server.pid"

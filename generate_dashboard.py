@@ -55,7 +55,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 
 DEFAULT_SUBNET = ipaddress.ip_network("192.168.1.0/24", strict=False)
@@ -93,6 +93,9 @@ SIMPLE_DASH_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 """
 
 GENERIC_SERVICE_NAMES = {"HTTP", "HTTPS", "APP", "DEV", "WEB", "PORT"}
+
+# A probe at or above this latency is flagged for operator attention in the UI.
+SLOW_LATENCY_MS = 250
 
 DEFAULT_SERVICE_DEFS = [
     {"port": 22, "name": "SSH", "icon": "⌁", "group": "Infrastructure"},
@@ -372,12 +375,12 @@ def is_safe_external_url(url: str) -> bool:
 
 
 def manual_from_dict(raw: dict[str, Any], default_group: str, source: str) -> ManualService:
-    url = str(raw.get("url") or raw.get("href") or "").strip()
+    url = str(raw.get("url") or "").strip()
     if not url:
         raise SystemExit(f"Manual service without url in {source}")
     if not is_safe_external_url(url):
         raise SystemExit(f"Manual service in {source} has unsupported URL scheme: {url[:60]!r}. Use http://, https://, mailto:, tel:, or a custom scheme://...")
-    name = str(raw.get("name") or raw.get("title") or url).strip()
+    name = str(raw.get("name") or url).strip()
     return ManualService(
         id=str(raw.get("id") or slug(f"{name}-{url}")),
         name=name,
@@ -389,40 +392,42 @@ def manual_from_dict(raw: dict[str, Any], default_group: str, source: str) -> Ma
     )
 
 
+def iter_grouped_items(raw: list, default_group: str) -> Iterator[tuple[dict[str, Any], str, str]]:
+    """Yield (entry, group, source_suffix) from a flat or {"group", "items"} list."""
+    for idx, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("items"), list):
+            group = str(item.get("group") or item.get("name") or default_group)
+            for jdx, child in enumerate(item["items"], start=1):
+                if isinstance(child, dict):
+                    yield child, group, f"[{idx}].items[{jdx}]"
+        else:
+            yield item, default_group, f"[{idx}]"
+
+
 def parse_manual_services(raw: Any, source: str) -> list[ManualService]:
-    result: list[ManualService] = []
     if raw is None:
-        return result
+        return []
     if not isinstance(raw, list):
         raise SystemExit(f"Bad manual_services section in {source}: use an array")
+    result: list[ManualService] = []
     seen: set[tuple[str, str]] = set()
-    for idx, item in enumerate(raw, start=1):
-        if isinstance(item, dict):
-            if "items" in item and isinstance(item.get("items"), list):
-                group = str(item.get("group") or item.get("name") or "Manual")
-                for jdx, child in enumerate(item["items"], start=1):
-                    if isinstance(child, dict):
-                        manual = manual_from_dict(child, group, f"{source}: manual_services[{idx}].items[{jdx}]")
-                        key = (manual.name.lower(), manual.url.lower())
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        result.append(manual)
-            else:
-                manual = manual_from_dict(item, "Manual", f"{source}: manual_services[{idx}]")
-                key = (manual.name.lower(), manual.url.lower())
-                if key in seen:
-                    continue
-                seen.add(key)
-                result.append(manual)
+    for item, group, where in iter_grouped_items(raw, "Manual"):
+        manual = manual_from_dict(item, group, f"{source}: manual_services{where}")
+        key = (manual.name.lower(), manual.url.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(manual)
     return result
 
 
 def bookmark_from_dict(raw: dict[str, Any], default_group: str) -> Bookmark:
-    url = str(raw.get("url") or raw.get("href") or "").strip()
+    url = str(raw.get("url") or "").strip()
     if url and not is_safe_external_url(url):
         raise SystemExit(f"Bookmark has unsupported URL scheme: {url[:60]!r}. Use http://, https://, mailto:, tel:, or a custom scheme://...")
-    name = str(raw.get("name") or raw.get("title") or url).strip()
+    name = str(raw.get("name") or url).strip()
     return Bookmark(
         name=name,
         url=url,
@@ -434,44 +439,33 @@ def bookmark_from_dict(raw: dict[str, Any], default_group: str) -> Bookmark:
 
 
 def parse_bookmarks(raw: Any) -> list[Bookmark]:
-    result: list[Bookmark] = []
     if raw is None:
-        return result
+        return []
     if not isinstance(raw, list):
         raise SystemExit("Bad bookmarks section: use an array")
+    result: list[Bookmark] = []
     seen: set[tuple[str, str]] = set()
-    for item in raw:
-        if not isinstance(item, dict):
+    for item, group, _ in iter_grouped_items(raw, "Bookmarks"):
+        if not item.get("url"):
             continue
-        if "items" in item and isinstance(item.get("items"), list):
-            group = str(item.get("group") or item.get("name") or "Bookmarks")
-            for child in item["items"]:
-                if isinstance(child, dict) and (child.get("url") or child.get("href")):
-                    bookmark = bookmark_from_dict(child, group)
-                    key = (bookmark.name.lower(), bookmark.url.lower())
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    result.append(bookmark)
-        elif item.get("url") or item.get("href"):
-            bookmark = bookmark_from_dict(item, "Bookmarks")
-            key = (bookmark.name.lower(), bookmark.url.lower())
-            if key in seen:
-                continue
-            seen.add(key)
-            result.append(bookmark)
+        bookmark = bookmark_from_dict(item, group)
+        key = (bookmark.name.lower(), bookmark.url.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(bookmark)
     return result
 
 
 def merge_config_dicts(base: dict[str, Any], override: dict[str, Any], *, preserve_subnets: bool = False) -> dict[str, Any]:
     merged = dict(base)
-    append_keys = {"services", "manual_services", "apps", "bookmarks", "groups", "duplicates", "duplicate_groups"}
+    append_keys = {"services", "manual_services", "bookmarks", "groups", "duplicates"}
     for key, value in override.items():
         if key in append_keys and isinstance(merged.get(key), list) and isinstance(value, list):
             merged[key] = [*merged[key], *value]
         elif key == "hosts" and isinstance(merged.get(key), dict) and isinstance(value, dict):
             merged[key] = {**merged[key], **value}
-        elif preserve_subnets and key in {"subnets", "subnet"} and key in merged:
+        elif preserve_subnets and key == "subnets" and key in merged:
             # Snapshots/overrides never overwrite the primary subnet list.
             continue
         else:
@@ -562,7 +556,7 @@ def empty_config() -> DashboardConfig:
 def build_config_from_dict(data: dict[str, Any], source: str) -> DashboardConfig:
     config = empty_config()
 
-    raw_subnets = data.get("subnets", data.get("subnet"))
+    raw_subnets = data.get("subnets")
     if raw_subnets is not None:
         if isinstance(raw_subnets, str):
             config.subnet_values = tuple(item.strip() for item in raw_subnets.split(",") if item.strip())
@@ -573,9 +567,9 @@ def build_config_from_dict(data: dict[str, Any], source: str) -> DashboardConfig
 
     config.groups.update(parse_groups(data.get("groups")))
     config.services.update(parse_services(data.get("services"), source))
-    config.manual_services = parse_manual_services(data.get("manual_services", data.get("apps")), source)
+    config.manual_services = parse_manual_services(data.get("manual_services"), source)
     config.bookmarks = parse_bookmarks(data.get("bookmarks"))
-    config.duplicate_groups = parse_duplicate_groups(data.get("duplicates", data.get("duplicate_groups")))
+    config.duplicate_groups = parse_duplicate_groups(data.get("duplicates"))
 
     raw_hosts = data.get("hosts", {}) or {}
     if not isinstance(raw_hosts, dict):
@@ -1223,6 +1217,14 @@ def status_label(probe: ProbeResult | None) -> str:
     return "online"
 
 
+def needs_attention(probe: ProbeResult | None) -> bool:
+    if not probe:
+        return False
+    if status_label(probe) in {"offline", "error", "auth"}:
+        return True
+    return probe.latency_ms is not None and probe.latency_ms >= SLOW_LATENCY_MS
+
+
 def probe_meta(probe: ProbeResult | None) -> str:
     if not probe:
         return ""
@@ -1263,7 +1265,9 @@ def status_html(probe: ProbeResult | None) -> str:
 
 def service_card_html(name: str, url: str, icon: str, group: str, tags: Iterable[str], probe: ProbeResult | None, subtitle: str, favicon: bool) -> str:
     meta = probe_meta(probe)
-    all_tags = item_tags(tags, [group, status_label(probe)])
+    status = status_label(probe)
+    attention = needs_attention(probe)
+    all_tags = item_tags(tags, [group, status])
     data_search = " ".join([name, url, group, subtitle, meta, all_tags])
     content = (
         f'{icon_html(icon, url, favicon)}'
@@ -1271,21 +1275,17 @@ def service_card_html(name: str, url: str, icon: str, group: str, tags: Iterable
         f'{f"<em>{html.escape(meta)}</em>" if meta else ""}</div>'
         f'{status_html(probe)}'
     )
-    attrs = f'class="svc-card" data-card data-group="{html.escape(group, quote=True)}" data-tags="{html.escape(all_tags, quote=True)}" data-search="{html.escape(data_search, quote=True)}"'
+    attrs = (
+        f'class="result-row svc-card" data-result data-card data-kind="service" '
+        f'data-status="{html.escape(status, quote=True)}" data-attention="{str(attention).lower()}" '
+        f'data-group="{html.escape(group, quote=True)}" data-tags="{html.escape(all_tags, quote=True)}" '
+        f'data-search="{html.escape(data_search, quote=True)}"'
+    )
     if url:
         return f'<a {attrs} href="{html.escape(url, quote=True)}" target="_blank" rel="noreferrer">{content}</a>'
-    return f'<div {attrs}>{content}</div>'
+    return f'<div {attrs} tabindex="0">{content}</div>'
 
 
-def table_service_html(ip: str, mac: str, port: int, config: DashboardConfig, probe: ProbeResult | None) -> str:
-    service = service_for_host(ip, mac, port, config)
-    url = service_url(ip, service, probe)
-    name = display_name(service.name, probe)
-    meta = probe_meta(probe)
-    label = f'<span>{html.escape(name)}{f"<em>{html.escape(meta)}</em>" if meta else ""}</span><b>{port}</b>'
-    if url:
-        return f'<a class="service service-link" href="{html.escape(url, quote=True)}" target="_blank" rel="noreferrer">{label}</a>'
-    return f'<span class="service">{label}</span>'
 
 
 def group_order(config: DashboardConfig, groups_present: Iterable[str]) -> list[str]:
@@ -1383,11 +1383,16 @@ def machine_card(data: DashboardData, host: Host, manual_items: list[ManualServi
     subnet = host_subnet_name(host.ip, data.subnets)
     service_count = len(service_cards)
     port_text = ", ".join(str(port) for port in host.open_ports) or "—"
-    statuses = [status_label(data.manual_status.get(item.id)) for item in manual_items] + [status_label(host.probes.get(port)) for port in host.open_ports]
+    probes = [data.manual_status.get(item.id) for item in manual_items] + [host.probes.get(port) for port in host.open_ports]
+    statuses = [status_label(probe) for probe in probes]
     main_status = "online" if any(status in {"online", "auth"} for status in statuses) else (statuses[0] if statuses else "unknown")
+    attention_probes = [probe for probe in probes if needs_attention(probe)]
+    attention = bool(attention_probes)
     duplicate = duplicate_group_for_host(data.config, host)
     duplicate_text = duplicate.name if duplicate else ""
     search = " ".join([host.ip, host.hostname, mac, subnet, port_text, duplicate_text, *statuses])
+    status_tokens = item_tags([main_status, *statuses])
+    machine_tags = item_tags([subnet, main_status, duplicate_text], map(str, host.open_ports))
     info = (
         f'<dl class="machine-info">'
         f'<div><dt>Hostname</dt><dd>{html.escape(host.hostname)}</dd></div>'
@@ -1400,75 +1405,46 @@ def machine_card(data: DashboardData, host: Host, manual_items: list[ManualServi
     )
     dup = duplicate_badge(data.config, host)
     summary_meta = f'{host.ip} · {subnet} · {service_count} service(s)' + (f' · duplicate: {duplicate_text}' if duplicate_text else '')
+    alert_label = "alert" if len(attention_probes) == 1 else "alerts"
+    summary_status = (
+        f'<span class="status status-attention">{len(attention_probes)} {alert_label}</span>'
+        if attention
+        else status_html(ProbeResult(status=main_status))
+    )
     return (
-        f'<details class="machine-card" data-machine data-subnet="{html.escape(subnet, quote=True)}" data-tags="{html.escape(item_tags([subnet, main_status, duplicate_text]), quote=True)}" data-search="{html.escape(search, quote=True)}">'
-        f'<summary><span class="machine-icon">🖥</span><span class="machine-title"><strong>{html.escape(title)}</strong><small>{html.escape(summary_meta)}</small></span>{dup}{status_html(ProbeResult(status=main_status))}</summary>'
+        f'<details class="result-row machine-card" data-result data-machine data-kind="machine" '
+        f'data-status="{html.escape(status_tokens, quote=True)}" data-attention="{str(attention).lower()}" '
+        f'data-subnet="{html.escape(subnet, quote=True)}" '
+        f'data-tags="{html.escape(machine_tags, quote=True)}" '
+        f'data-search="{html.escape(search, quote=True)}">'
+        f'<summary><span class="machine-icon"><span class="node-led"></span></span>'
+        f'<span class="machine-title"><strong>{html.escape(title)}</strong><small>{html.escape(summary_meta)}</small></span>'
+        f'{dup}{summary_status}<span class="row-chevron">⌄</span></summary>'
         f'{info}<div class="machine-grid">{"".join(service_cards)}</div>'
         f'</details>'
     )
 
 
-def manual_external_card(data: DashboardData, item: ManualService) -> str:
-    probe = data.manual_status.get(item.id)
-    search = " ".join([item.name, item.url, item.group, *item.tags, status_label(probe)])
-    return (
-        f'<details class="machine-card" data-machine data-subnet="Manual" data-tags="manual {html.escape(status_label(probe), quote=True)}" data-search="{html.escape(search, quote=True)}">'
-        f'<summary><span class="machine-icon">★</span><span class="machine-title"><strong>{html.escape(item.name)}</strong><small>{html.escape(item.url)} · manual</small></span>{status_html(probe)}</summary>'
-        f'<div class="machine-grid">{manual_service_card(item, probe)}</div>'
-        f'</details>'
-    )
 
 
-def render_machine_sections(data: DashboardData) -> str:
-    manual_by_host, unmatched_manual = match_manual_services(data)
-    cards = [machine_card(data, host, manual_by_host.get(host.ip, [])) for host in data.hosts]
-    cards.extend(manual_external_card(data, item) for item in unmatched_manual)
-    if not cards:
-        return '<div class="empty">Физические машины с открытыми сервисами не найдены</div>'
-    return f'<section class="machine-section" data-section><div class="machine-list">{"".join(cards)}</div></section>'
 
 
-def render_subnet_sections(data: DashboardData) -> str:
-    manual_by_host, unmatched_manual = match_manual_services(data)
-    sections: list[str] = []
-    for subnet in data.subnets:
-        hosts = [host for host in data.hosts if ipaddress.ip_address(host.ip) in subnet]
-        if not hosts:
-            sections.append(
-                f'<section class="subnet-block" data-section data-search="{html.escape(str(subnet), quote=True)}">'
-                f'<div class="subnet-head"><div><h2>▦ {html.escape(str(subnet))}</h2><p>Нет найденных машин</p></div><span class="chip">0 hosts</span></div>'
-                f'</section>'
-            )
-            continue
-        cards = [machine_card(data, host, manual_by_host.get(host.ip, [])) for host in hosts]
-        service_count = sum(len(host.open_ports) + len(manual_by_host.get(host.ip, [])) for host in hosts)
-        sections.append(
-            f'<section class="subnet-block" data-section data-search="{html.escape(str(subnet), quote=True)}">'
-            f'<div class="subnet-head"><div><h2>▦ {html.escape(str(subnet))}</h2><p>{len(hosts)} host(s) · {service_count} service(s)</p></div><span class="chip">{len(hosts)} hosts</span></div>'
-            f'<div class="machine-list">{"".join(cards)}</div>'
-            f'</section>'
-        )
-
-    if unmatched_manual:
-        cards = [manual_external_card(data, item) for item in unmatched_manual]
-        sections.append(
-            f'<section class="subnet-block" data-section data-search="manual external">'
-            f'<div class="subnet-head"><div><h2>★ Manual / external</h2><p>Сервисы из конфига без найденной физической машины</p></div></div>'
-            f'<div class="machine-list">{"".join(cards)}</div>'
-            f'</section>'
-        )
-
-    return "\n".join(sections) or '<div class="empty">Подсети с машинами не найдены</div>'
 
 
 def collect_bookmarks(config: DashboardConfig) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = {}
     for item in config.bookmarks:
+        tags = item_tags(item.tags, [item.group])
         data_search = " ".join([item.name, item.url, item.group, *item.tags])
         html_item = (
-            f'<a class="bookmark" data-card data-group="{html.escape(item.group, quote=True)}" data-tags="{html.escape(item_tags(item.tags, [item.group]), quote=True)}" '
-            f'data-search="{html.escape(data_search, quote=True)}" href="{html.escape(item.url, quote=True)}" target="_blank" rel="noreferrer">'
-            f'{icon_html(item.icon, item.url, item.favicon, "↗")}<span>{html.escape(item.name)}</span></a>'
+            f'<a class="result-row bookmark" data-result data-card data-kind="link" data-status="unknown" '
+            f'data-attention="false" data-group="{html.escape(item.group, quote=True)}" '
+            f'data-tags="{html.escape(tags, quote=True)}" data-search="{html.escape(data_search, quote=True)}" '
+            f'href="{html.escape(item.url, quote=True)}" target="_blank" rel="noreferrer">'
+            f'{icon_html(item.icon, item.url, item.favicon, "↗")}'
+            f'<span class="card-body"><strong>{html.escape(item.name)}</strong>'
+            f'<small>{html.escape(item.group)}</small><em>{html.escape(item.url)}</em></span>'
+            f'<span class="row-action">↗</span></a>'
         )
         groups.setdefault(item.group, []).append(html_item)
     return groups
@@ -1478,234 +1454,478 @@ def render(data: DashboardData) -> str:
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     subnets_text = ", ".join(str(subnet) for subnet in data.subnets)
     ports_text = ", ".join(map(str, data.ports))
-    services_total = sum(len(h.open_ports) for h in data.hosts) + len(data.config.manual_services)
-    linked_services = len(data.config.manual_services) + sum(1 for host in data.hosts for port in host.open_ports if service_url(host.ip, service_for_host(host.ip, host.mac, port, data.config), host.probes.get(port)))
+    services_total = sum(len(host.open_ports) for host in data.hosts) + len(data.config.manual_services)
+    linked_services = len(data.config.manual_services) + sum(
+        1
+        for host in data.hosts
+        for port in host.open_ports
+        if service_url(host.ip, service_for_host(host.ip, host.mac, port, data.config), host.probes.get(port))
+    )
+    probes = [probe for host in data.hosts for probe in host.probes.values()] + list(data.manual_status.values())
+    offline_count = sum(status_label(probe) in {"offline", "error"} for probe in probes)
+    auth_count = sum(status_label(probe) == "auth" for probe in probes)
+    slow_count = sum(probe.latency_ms is not None and probe.latency_ms >= SLOW_LATENCY_MS for probe in probes)
+    attention_count = sum(needs_attention(probe) for probe in probes)
+    if offline_count:
+        pulse_state, pulse_label = "attention", "Attention"
+    elif auth_count or slow_count:
+        pulse_state, pulse_label = "watch", "Watch"
+    else:
+        pulse_state, pulse_label = "nominal", "Nominal"
 
-    machine_html = render_machine_sections(data)
-    subnet_html = render_subnet_sections(data)
+    manual_by_host, _ = match_manual_services(data)
+    machine_attention_count = 0
+    for host in data.hosts:
+        host_probes = list(host.probes.values()) + [
+            data.manual_status.get(item.id) for item in manual_by_host.get(host.ip, [])
+        ]
+        if any(needs_attention(probe) for probe in host_probes):
+            machine_attention_count += 1
+    attention_result_count = attention_count + machine_attention_count
+    machine_results = "".join(machine_card(data, host, manual_by_host.get(host.ip, [])) for host in data.hosts)
     cards_by_group = collect_cards(data)
+    service_results = "".join(
+        card
+        for group in group_order(data.config, cards_by_group)
+        for card in cards_by_group.get(group, [])
+    )
     bookmark_groups = collect_bookmarks(data.config)
-    groups_present = set(cards_by_group) | set(bookmark_groups)
+    bookmark_results = "".join(
+        card
+        for group in group_order(data.config, bookmark_groups)
+        for card in bookmark_groups.get(group, [])
+    )
+    result_total = len(data.hosts) + services_total + len(data.config.bookmarks)
+    results_html = machine_results + service_results + bookmark_results
+    if not results_html:
+        results_html = '<div class="empty-static">No machines, services, or links found.</div>'
 
-    sections = []
-    for group in group_order(data.config, groups_present):
-        items = cards_by_group.get(group, [])
-        if not items:
-            continue
-        icon = data.config.groups.get(group, "▦")
-        sections.append(f'<section class="group"><h2>{html.escape(icon)} {html.escape(group)}</h2><div class="card-grid">{"".join(items)}</div></section>')
-    cards_html = "\n".join(sections) or '<div class="empty">Сервисы не найдены</div>'
-
-    bookmark_sections = []
-    for group in group_order(data.config, bookmark_groups):
-        items = bookmark_groups.get(group, [])
-        if not items:
-            continue
-        icon = data.config.groups.get(group, "↗")
-        bookmark_sections.append(f'<section class="group bookmarks"><h2>{html.escape(icon)} {html.escape(group)}</h2><div class="bookmark-grid">{"".join(items)}</div></section>')
-    bookmarks_html = "\n".join(bookmark_sections)
-
-    all_tags = sorted({tag for item in data.config.manual_services for tag in item.tags} | {tag for item in data.config.bookmarks for tag in item.tags} | {service.group for service in data.config.services.values()} | {group.name for group in data.config.duplicate_groups} | {str(subnet) for subnet in data.subnets} | {"online", "offline", "auth", "error"})
-    tags_html = "".join(f'<button class="tag" data-tag="{html.escape(tag, quote=True)}">{html.escape(tag)}</button>' for tag in all_tags if tag)
+    subnet_rows = []
+    for subnet in data.subnets:
+        subnet_hosts = [host for host in data.hosts if ipaddress.ip_address(host.ip) in subnet]
+        subnet_probes = [probe for host in subnet_hosts for probe in host.probes.values()]
+        subnet_attention = sum(needs_attention(probe) for probe in subnet_probes)
+        state = "attention" if subnet_attention else "nominal"
+        subnet_rows.append(
+            f'<button type="button" class="subnet-signal" data-query="subnet:{html.escape(str(subnet), quote=True)}">'
+            f'<span class="signal-dot signal-{state}"></span><span><strong>{html.escape(str(subnet))}</strong>'
+            f'<small>{len(subnet_hosts)} hosts · {subnet_attention} attention</small></span><span class="signal-arrow">→</span></button>'
+        )
+    subnets_html = "".join(subnet_rows)
+    default_scope = "attention" if attention_result_count else "all"
     meta_details = f"Subnets: {subnets_text}\nGenerated: {generated}\nPorts: {ports_text}"
 
-    rows = []
-    for host in data.hosts:
-        mac = host.mac or "—"
-        services_html = " ".join(table_service_html(host.ip, host.mac, port, data.config, host.probes.get(port)) for port in host.open_ports)
-        search_text = " ".join([host.ip, host.hostname, mac, services_html])
-        rows.append(
-            f'<tr data-row data-search="{html.escape(search_text, quote=True)}">'
-            f'<td data-label="IP"><div class="node-cell"><span class="node-dot"></span><div><strong>{html.escape(host.ip)}</strong><small>LAN node</small></div></div></td>'
-            f'<td data-label="Name"><span class="device-name">{html.escape(host.hostname)}</span></td>'
-            f'<td data-label="MAC"><code>{html.escape(mac)}</code></td>'
-            f'<td data-label="Services"><div class="services">{services_html}</div></td>'
-            '</tr>'
-        )
-    rows_html = "\n".join(rows) or '<tr><td colspan="4" class="empty">Узлы с открытыми сервисами не найдены</td></tr>'
-
     return f"""<!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Simple Dash</title>
+  <title>Simple Dash — Command Center</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="assets/favicon.svg">
   <style>
     :root {{
-      color-scheme:dark;
-      --bg:#0d1116;
-      --panel:#212730e6;
-      --panel-soft:#252f3dd1;
-      --line:#49505980;
-      --line-strong:#757d8975;
-      --text:#d5d8dbf5;
-      --copy:#d5d8dbd6;
-      --muted:#9fa4abad;
-      --muted-strong:#d5d8dbcc;
-      --accent:#e86a52;
-      --accent-rust:#8f3222;
-      --accent-blue:#6a9fcc;
-      --ok:#72e89d;
-      --warn:#f7cf68;
-      --bad:#ff7b72;
-      --mono:"SFMono-Regular","SF Mono",Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      color-scheme: dark;
+      --ink: #0a0f12;
+      --surface: #11191d;
+      --surface-raised: #172228;
+      --surface-hover: #1c2a31;
+      --line: #2a3a42;
+      --line-strong: #3c515b;
+      --text: #e8f0f2;
+      --copy: #b6c5ca;
+      --muted: #72868e;
+      --signal: #ffb454;
+      --signal-soft: #5f4528;
+      --ice: #9ad9e6;
+      --ok: #79d2aa;
+      --warn: #e9c46a;
+      --bad: #ff7d7a;
+      --display: "Avenir Next Condensed", "Arial Narrow", "Roboto Condensed", sans-serif;
+      --body: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "SFMono-Regular", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
     }}
-    * {{ box-sizing:border-box; }}
-    body {{ margin:0; min-height:100vh; color:var(--text); background:var(--bg); font:14px/1.55 var(--mono); }}
-    body::before {{ content:""; position:fixed; inset:0; pointer-events:none; opacity:.28; background:radial-gradient(circle at 18% 10%, rgba(232,106,82,.16), transparent 26rem), radial-gradient(circle at 82% 12%, rgba(106,159,204,.13), transparent 28rem), linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px); background-size:auto,auto,48px 48px,48px 48px; }}
-    .site-tilt-layer {{ position:relative; z-index:1; }}
-    main,.content-shell {{ width:min(1180px,100%); margin:auto; padding:34px 18px 48px; position:relative; }}
-    .packages-dashboard {{ display:grid; gap:1rem; }}
-    .content-card {{ border:1px solid var(--line-strong); background:var(--panel); overflow:hidden; }}
-    .content-card-header {{ display:flex; align-items:baseline; justify-content:space-between; gap:1rem; padding:.78rem 1rem; border-bottom:1px solid var(--line); background:var(--panel-soft); }}
-    .content-card-title {{ margin:0; color:var(--text); font-family:var(--mono); font-size:.82rem; font-weight:500; letter-spacing:.16em; line-height:1.2; text-transform:uppercase; }}
-    .content-card-body {{ padding:1rem; }}
-    .packages-count {{ color:var(--muted); font-family:var(--mono); font-size:.68rem; }}
-    .hero,.content-hero {{ border:1px solid var(--line-strong); border-left:2px solid var(--accent-rust); background:var(--panel); padding:clamp(1rem,2.4vw,1.5rem); }}
-    .hero::after {{ display:none; }}
-    .topline {{ display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; flex-wrap:wrap; }}
-    .brand {{ display:flex; align-items:center; min-width:0; }}
-    .brand-logo {{ width:clamp(10rem, 24vw, 17.5rem); height:auto; display:block; border:1px solid var(--line); background:#0d1116; }}
-    .header-actions {{ display:flex; align-items:center; justify-content:flex-end; gap:.5rem; flex-wrap:wrap; }}
-    .header-stats {{ display:flex; align-items:center; justify-content:flex-end; gap:.42rem; flex-wrap:wrap; }}
-    .header-stat {{ min-height:2.35rem; display:inline-flex; align-items:center; gap:.45rem; border:1px solid var(--line); border-left:2px solid var(--accent-rust); background:rgba(255,255,255,.015); padding:0 .68rem; font-family:var(--mono); }}
-    .header-stat b {{ color:var(--text); font-size:.9rem; line-height:1; }}
-    .header-stat em {{ color:var(--muted); font-size:.58rem; line-height:1; font-style:normal; text-transform:uppercase; letter-spacing:.08em; }}
-    .meta-card {{ display:inline-flex; align-items:center; min-height:2.35rem; border:1px solid var(--line); background:rgba(255,255,255,.015); color:var(--muted-strong); padding:0 .68rem; font-family:var(--mono); font-size:.58rem; text-transform:uppercase; letter-spacing:.08em; cursor:help; }}
-    .meta-card strong {{ color:var(--muted-strong); font-size:inherit; font-weight:500; }}
-    .toolbar {{ display:flex; align-items:center; gap:.55rem; margin-top:.75rem; flex-wrap:wrap; }}
-    .search {{ flex:1 1 280px; position:relative; }} .search span {{ position:absolute; left:.85rem; top:50%; transform:translateY(-50%); color:var(--muted); font-family:var(--mono); }}
-    input {{ width:100%; height:2.95rem; padding:0 .85rem 0 2.35rem; border:1px solid var(--line-strong); outline:0; background:rgba(0,0,0,.18); color:var(--text); font: .82rem/1.2 var(--mono); }}
-    input:focus {{ border-color:rgba(232,106,82,.55); box-shadow:inset 2px 0 0 var(--accent-rust); }}
-    .chip,.view-btn,.tag {{ min-height:2.35rem; display:inline-flex; align-items:center; justify-content:center; border:1px solid var(--line); background:rgba(255,255,255,.015); color:var(--muted-strong); padding:0 .78rem; font-family:var(--mono); font-size:.68rem; text-transform:uppercase; letter-spacing:.07em; text-decoration:none; cursor:pointer; }}
-    .view-btn.active,.tag.active {{ border-color:rgba(232,106,82,.55); color:var(--accent); background:rgba(232,106,82,.08); box-shadow:inset 2px 0 0 var(--accent-rust); }}
-    .tags {{ display:none; }}
-    .stats {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.55rem; margin:0; }}
-    .stat-card {{ min-height:3.8rem; border:1px solid var(--line-strong); border-left:2px solid var(--accent-rust); background:rgba(255,255,255,.015); padding:.62rem .78rem; display:flex; align-items:center; justify-content:space-between; gap:.8rem; }}
-    .card-label {{ color:var(--muted); font-family:var(--mono); font-size:.62rem; text-transform:uppercase; letter-spacing:.08em; }} .num {{ display:block; color:var(--text); font-family:var(--mono); font-size:1.42rem; line-height:1; font-weight:800; }}
-    .group {{ margin-top:1.25rem; }} h2 {{ margin:0 0 .75rem; color:var(--muted-strong); font-family:var(--mono); font-size:.86rem; letter-spacing:.02em; }}
-    .card-grid,.bookmark-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; align-items:start; }}
-    .subnet-block {{ margin-top:1rem; border:1px solid var(--line-strong); border-left:2px solid var(--accent-rust); background:var(--panel); padding:1rem; }}
-    .subnet-head {{ display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; margin-bottom:.85rem; }}
-    .subnet-head h2 {{ margin:0 0 .25rem; }} .subnet-head p {{ margin:0; color:var(--muted); font-family:var(--mono); font-size:.72rem; }}
-    .machine-list {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; align-items:start; }}
-    .machine-card,.packages-like-card {{ min-width:0; border:1px solid var(--line-strong); background:rgba(255,255,255,.015); transition:border-color 140ms ease, background 140ms ease; }}
-    .machine-card:hover,.machine-card:focus-within,.svc-card:hover,.svc-card:focus-within,.bookmark:hover,.bookmark:focus-within {{ border-color:rgba(242,138,46,.42); background:rgba(255,255,255,.028); }}
-    .machine-card summary {{ display:flex; align-items:center; gap:.75rem; padding:.9rem; cursor:pointer; list-style:none; }}
-    .machine-card summary::-webkit-details-marker {{ display:none; }} .machine-card[open] summary {{ border-bottom:1px solid var(--line); background:var(--panel-soft); }}
-    .machine-icon,.icon {{ width:2.5rem; height:2.5rem; display:grid; place-items:center; flex:none; border:1px solid var(--line); background:rgba(0,0,0,.18); font-size:1.2rem; overflow:hidden; }}
-    .icon img {{ width:1.35rem; height:1.35rem; object-fit:contain; }}
-    .machine-title {{ min-width:0; flex:1; }} .machine-title strong {{ display:block; color:var(--text); font-family:var(--mono); font-size:.86rem; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }} .machine-title small {{ display:block; color:var(--muted); font-family:var(--mono); font-size:.68rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-    .machine-info {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:.55rem; margin:.85rem .9rem 0; }} .machine-info div {{ border:1px solid var(--line); background:rgba(0,0,0,.16); padding:.55rem; }} .machine-info dt {{ color:var(--muted); font-family:var(--mono); font-size:.62rem; text-transform:uppercase; letter-spacing:.08em; }} .machine-info dd {{ margin:.15rem 0 0; color:var(--muted-strong); font-family:var(--mono); font-size:.72rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
-    .machine-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:.65rem; padding:.9rem; }}
-    .svc-card,.bookmark {{ min-width:0; display:flex; align-items:center; gap:.7rem; border:1px solid var(--line-strong); background:rgba(255,255,255,.015); color:var(--text); text-decoration:none; padding:.78rem; transition:border-color 140ms ease, background 140ms ease; }}
-    .svc-card {{ min-height:5.2rem; }} .bookmark {{ min-height:3.7rem; }} .bookmark .icon {{ width:2rem; height:2rem; font-size:1rem; }}
-    .card-body {{ min-width:0; flex:1; }} .card-body strong {{ display:block; color:var(--text); font-family:var(--mono); font-size:.8rem; font-weight:650; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }} .card-body small,.card-body em {{ display:block; font-family:var(--mono); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-style:normal; }} .card-body small {{ color:var(--muted-strong); font-size:.68rem; font-weight:400; letter-spacing:-.025em; opacity:.88; }} .card-body em {{ color:var(--muted); font-size:.62rem; font-weight:400; letter-spacing:-.015em; }}
-    .status,.duplicate {{ flex:none; align-self:flex-start; display:inline-flex; align-items:center; border:1px solid var(--line); padding:.14rem .5rem; font-family:var(--mono); font-size:.62rem; letter-spacing:.08em; line-height:1.25; text-transform:uppercase; background:transparent; }} .status-online {{ border-color:rgba(74,222,128,.55); color:var(--ok); }} .status-auth {{ border-color:rgba(251,191,36,.55); color:var(--warn); }} .status-offline,.status-error {{ border-color:rgba(255,123,114,.55); color:var(--bad); }} .status-unknown {{ color:var(--muted); }} .duplicate {{ border-color:rgba(251,191,36,.55); color:var(--warn); }}
-    .panel {{ margin-top:1.25rem; border:1px solid var(--line-strong); border-left:2px solid var(--accent-rust); background:var(--panel); overflow:hidden; }}
-    .panel-head {{ display:flex; align-items:center; justify-content:space-between; gap:.8rem; padding:1rem 1rem 0; flex-wrap:wrap; }} .muted {{ color:var(--muted); font-family:var(--mono); font-size:.72rem; }}
-    table {{ width:100%; border-collapse:separate; border-spacing:0; margin-top:.7rem; }} th,td {{ padding:.85rem 1rem; border-bottom:1px solid var(--line); text-align:left; vertical-align:middle; }} th {{ color:var(--muted); font-family:var(--mono); font-size:.64rem; text-transform:uppercase; letter-spacing:.1em; }} tbody tr:hover {{ background:rgba(255,255,255,.028); }} tbody tr:last-child td {{ border-bottom:0; }}
-    .node-cell {{ display:flex; align-items:center; gap:.65rem; }} .node-cell strong {{ font-family:var(--mono); font-size:.82rem; }} .node-cell small {{ display:block; color:var(--muted); font-family:var(--mono); font-size:.66rem; }} .node-dot {{ width:.55rem; height:.55rem; background:var(--accent); flex:0 0 auto; }} .device-name {{ font-family:var(--mono); font-weight:700; }}
-    code {{ border:1px solid var(--line); background:rgba(0,0,0,.22); color:var(--muted-strong); padding:.22rem .42rem; font:.68rem/1.35 var(--mono); }}
-    .services {{ display:flex; flex-wrap:wrap; gap:.45rem; }} .service {{ display:inline-flex; align-items:center; gap:.45rem; min-height:2rem; border:1px solid var(--line); background:rgba(255,255,255,.015); color:var(--text); padding:.34rem .55rem; text-decoration:none; font-family:var(--mono); }} .service span {{ display:flex; flex-direction:column; line-height:1.2; }} .service em {{ max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:.62rem; font-style:normal; }} .service b {{ color:var(--accent-blue); font-size:.68rem; }} .service-link:hover {{ border-color:rgba(232,106,82,.55); color:var(--accent); }}
-    .empty {{ color:var(--muted); text-align:center; padding:2rem; font-family:var(--mono); }} .hidden {{ display:none !important; }}
-    #subnets-view,#cards-view,#table-view {{ display:none; }} body.subnets-mode #subnets-view {{ display:block; }} body.groups-mode #cards-view {{ display:block; }} body.table-mode #table-view {{ display:block; }} body.subnets-mode #machine-view,body.groups-mode #machine-view,body.table-mode #machine-view {{ display:none; }}
-    @media (max-width:860px) {{ .card-grid,.bookmark-grid,.machine-list {{ grid-template-columns:1fr; }} .stats {{ grid-template-columns:1fr; }} .header-actions,.header-stats {{ justify-content:flex-start; }} .meta-card {{ max-width:none; }} }}
-    @media (max-width:760px) {{ main {{ padding:1rem .7rem 1.7rem; }} .hero {{ padding:1rem; }} table,thead,tbody,tr,th,td {{ display:block; }} thead {{ display:none; }} tbody tr {{ padding:.75rem 0; border-bottom:1px solid var(--line); }} td {{ display:flex; justify-content:space-between; gap:1rem; border:0; padding:.55rem 1rem; }} td::before {{ content:attr(data-label); color:var(--muted); font-family:var(--mono); font-size:.62rem; text-transform:uppercase; letter-spacing:.1em; }} td[data-label="Services"] {{ display:block; }} td[data-label="Services"]::before {{ display:block; margin-bottom:.6rem; }} .node-cell {{ justify-content:flex-end; text-align:right; }} }}
+    * {{ box-sizing: border-box; }}
+    html {{ background: var(--ink); }}
+    body {{ margin: 0; min-height: 100vh; color: var(--text); background: var(--ink); font: 14px/1.5 var(--body); }}
+    body::before {{
+      content: ""; position: fixed; inset: 0; pointer-events: none; opacity: .55;
+      background:
+        linear-gradient(90deg, transparent 0, transparent calc(50% - 660px), rgba(154,217,230,.045) calc(50% - 660px), transparent calc(50% - 659px)),
+        linear-gradient(90deg, transparent calc(50% + 659px), rgba(154,217,230,.045) calc(50% + 660px), transparent calc(50% + 661px));
+    }}
+    button, input {{ font: inherit; }}
+    button, a {{ -webkit-tap-highlight-color: transparent; }}
+    button:focus-visible, a:focus-visible, input:focus-visible, summary:focus-visible {{
+      outline: 2px solid var(--signal); outline-offset: 2px;
+    }}
+    .shell {{ width: min(1320px, 100%); margin: 0 auto; padding: 0 24px 52px; position: relative; }}
+    .topbar {{ min-height: 82px; display: flex; align-items: center; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--line); }}
+    .brand {{ display: flex; align-items: center; gap: 12px; min-width: 0; }}
+    .brand img {{ width: 38px; height: 38px; border: 1px solid var(--line-strong); background: var(--surface); }}
+    .brand-copy strong {{ display: block; font: 700 1.05rem/1 var(--display); letter-spacing: .12em; text-transform: uppercase; }}
+    .brand-copy small {{ display: block; margin-top: 5px; color: var(--muted); font: .64rem/1 var(--mono); letter-spacing: .11em; text-transform: uppercase; }}
+    .top-meta {{ display: flex; align-items: center; gap: 18px; color: var(--muted); font: .68rem/1.4 var(--mono); }}
+    .snapshot {{ display: flex; align-items: center; gap: 8px; }}
+    .snapshot::before {{ content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ice); box-shadow: 0 0 0 4px rgba(154,217,230,.08); }}
+    .data-link {{ color: var(--copy); text-decoration: none; border-bottom: 1px solid var(--line-strong); padding: 4px 0; }}
+    .command-deck {{ position: relative; margin-top: 28px; border: 1px solid var(--line-strong); border-top: 3px solid var(--signal); background: var(--surface); overflow: hidden; }}
+    .command-deck::after {{
+      content: ""; position: absolute; inset: 0 auto 0 -22%; width: 18%; pointer-events: none;
+      background: linear-gradient(90deg, transparent, rgba(154,217,230,.08), transparent);
+      animation: scan-once 1050ms cubic-bezier(.2,.8,.2,1) 180ms both;
+    }}
+    @keyframes scan-once {{ to {{ transform: translateX(680%); }} }}
+    .command-label {{ padding: 16px 20px 0; color: var(--signal); font: .65rem/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; }}
+    .command-line {{ display: grid; grid-template-columns: 28px 1fr auto auto; align-items: center; gap: 12px; min-height: 78px; padding: 0 20px; }}
+    .prompt {{ color: var(--signal); font: 700 1.65rem/1 var(--mono); }}
+    .command-line input {{ min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font: 600 clamp(1rem, 2.2vw, 1.45rem)/1.2 var(--mono); }}
+    .command-line input::placeholder {{ color: #5f727a; opacity: 1; }}
+    .keycap {{ border: 1px solid var(--line-strong); border-bottom-color: #1a252a; background: var(--surface-raised); color: var(--muted); padding: 6px 8px; font: .65rem/1 var(--mono); }}
+    .clear-command {{ border: 0; background: transparent; color: var(--muted); padding: 8px; cursor: pointer; }}
+    .command-foot {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 20px; border-top: 1px solid var(--line); background: rgba(0,0,0,.12); }}
+    .scope-bar, .quick-queries {{ display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
+    .scope, .quick-query {{
+      min-height: 30px; border: 1px solid var(--line); background: transparent; color: var(--muted); padding: 0 10px;
+      font: .65rem/1 var(--mono); letter-spacing: .04em; cursor: pointer;
+    }}
+    .scope.active {{ border-color: var(--signal-soft); background: rgba(255,180,84,.08); color: var(--signal); }}
+    .scope b {{ margin-left: 5px; color: var(--copy); font-weight: 500; }}
+    .quick-query:hover {{ color: var(--ice); border-color: var(--line-strong); }}
+    .workspace {{ display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 20px; margin-top: 20px; align-items: start; }}
+    .signal-rail {{ display: grid; gap: 14px; position: sticky; top: 16px; }}
+    .rail-card {{ border: 1px solid var(--line); background: var(--surface); }}
+    .rail-title {{ margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font: .62rem/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }}
+    .pulse {{ padding: 16px 14px 14px; }}
+    .pulse-state {{ display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }}
+    .pulse-state strong {{ font: 800 1.75rem/.95 var(--display); letter-spacing: .06em; text-transform: uppercase; }}
+    .pulse-state small {{ color: var(--muted); font: .62rem/1 var(--mono); }}
+    .pulse-nominal strong {{ color: var(--ok); }} .pulse-watch strong {{ color: var(--warn); }} .pulse-attention strong {{ color: var(--bad); }}
+    .pulse-stats {{ display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 16px; border-top: 1px solid var(--line); }}
+    .pulse-stat {{ padding: 12px 6px 0; }}
+    .pulse-stat + .pulse-stat {{ border-left: 1px solid var(--line); padding-left: 10px; }}
+    .pulse-stat b {{ display: block; font: 700 1rem/1 var(--mono); }}
+    .pulse-stat span {{ display: block; margin-top: 5px; color: var(--muted); font: .57rem/1 var(--mono); text-transform: uppercase; }}
+    .subnet-list {{ display: grid; }}
+    .subnet-signal {{ width: 100%; display: grid; grid-template-columns: 9px 1fr auto; align-items: center; gap: 10px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); padding: 12px 14px; text-align: left; cursor: pointer; }}
+    .subnet-signal:last-child {{ border-bottom: 0; }}
+    .subnet-signal:hover {{ background: var(--surface-hover); }}
+    .subnet-signal strong, .subnet-signal small {{ display: block; font-family: var(--mono); }}
+    .subnet-signal strong {{ font-size: .69rem; font-weight: 550; }}
+    .subnet-signal small {{ margin-top: 3px; color: var(--muted); font-size: .57rem; }}
+    .signal-dot {{ width: 7px; height: 7px; border-radius: 50%; }} .signal-nominal {{ background: var(--ok); }} .signal-attention {{ background: var(--warn); }}
+    .signal-arrow {{ color: var(--muted); font: .72rem/1 var(--mono); }}
+    .syntax {{ padding: 13px 14px 15px; color: var(--muted); font: .62rem/1.75 var(--mono); }}
+    .syntax code {{ color: var(--ice); background: transparent; }}
+    .results-panel {{ min-width: 0; border: 1px solid var(--line); background: var(--surface); }}
+    .results-head {{ min-height: 49px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--line); }}
+    .results-head h1 {{ margin: 0; font: 750 .78rem/1 var(--display); letter-spacing: .13em; text-transform: uppercase; }}
+    .result-count {{ color: var(--muted); font: .62rem/1 var(--mono); }}
+    .results-list {{ display: grid; }}
+    .result-row {{ min-width: 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); text-decoration: none; }}
+    .results-list > .result-row:last-child {{ border-bottom: 0; }}
+    .result-row:hover, .result-row.selected, .result-row:focus-within {{ background: var(--surface-hover); }}
+    .svc-card, .bookmark {{ min-height: 76px; display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; align-items: center; gap: 14px; padding: 12px 14px; }}
+    .bookmark {{ grid-template-columns: 42px minmax(0, 1fr) auto; }}
+    .icon, .machine-icon {{ width: 40px; height: 40px; display: grid; place-items: center; border: 1px solid var(--line); background: var(--ink); overflow: hidden; font-size: 1.05rem; }}
+    .icon img {{ width: 22px; height: 22px; object-fit: contain; }}
+    .card-body, .machine-title {{ min-width: 0; }}
+    .card-body strong, .machine-title strong {{ display: block; overflow: hidden; color: var(--text); font: 650 .83rem/1.25 var(--body); text-overflow: ellipsis; white-space: nowrap; }}
+    .card-body small, .card-body em, .machine-title small {{ display: block; overflow: hidden; margin-top: 3px; color: var(--muted); font: .62rem/1.35 var(--mono); font-style: normal; text-overflow: ellipsis; white-space: nowrap; }}
+    .card-body em {{ color: #8fa1a8; }}
+    .status, .duplicate {{ display: inline-flex; align-items: center; justify-content: center; min-height: 24px; border: 1px solid var(--line-strong); padding: 0 7px; font: .56rem/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; }}
+    .status-online {{ color: var(--ok); border-color: rgba(121,210,170,.35); }} .status-auth {{ color: var(--warn); border-color: rgba(233,196,106,.35); }}
+    .status-offline, .status-error {{ color: var(--bad); border-color: rgba(255,125,122,.4); }} .status-unknown {{ color: var(--muted); }}
+    .status-attention {{ color: var(--signal); border-color: rgba(255,180,84,.45); background: rgba(255,180,84,.06); }}
+    [data-attention="true"] .node-led {{ background: var(--signal); box-shadow: 0 0 0 5px rgba(255,180,84,.08); }}
+    .duplicate {{ color: var(--warn); border-color: rgba(233,196,106,.3); }}
+    .row-action, .row-chevron {{ color: var(--muted); font: .9rem/1 var(--mono); }}
+    .machine-card summary {{ min-height: 78px; display: grid; grid-template-columns: 42px minmax(0,1fr) auto auto auto; align-items: center; gap: 12px; padding: 12px 14px; list-style: none; cursor: pointer; }}
+    .machine-card summary::-webkit-details-marker {{ display: none; }}
+    .machine-card[open] {{ background: rgba(255,255,255,.018); }}
+    .machine-card[open] summary {{ border-bottom: 1px solid var(--line); }}
+    .machine-card[open] .row-chevron {{ transform: rotate(180deg); }}
+    .node-led {{ width: 9px; height: 9px; border-radius: 50%; background: var(--ice); box-shadow: 0 0 0 5px rgba(154,217,230,.07); }}
+    .machine-info {{ display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1px; margin: 0; background: var(--line); border-bottom: 1px solid var(--line); }}
+    .machine-info div {{ min-width: 0; background: #10181c; padding: 11px 14px; }}
+    .machine-info dt {{ color: var(--muted); font: .55rem/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; }}
+    .machine-info dd {{ overflow: hidden; margin: 5px 0 0; color: var(--copy); font: .64rem/1.3 var(--mono); text-overflow: ellipsis; white-space: nowrap; }}
+    .machine-info code {{ color: var(--ice); font: inherit; }}
+    .machine-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1px; padding: 1px; background: var(--line); }}
+    .machine-grid .result-row {{ min-height: 68px; background: #10181c; border: 0; }}
+    .machine-grid .result-row:hover {{ background: var(--surface-hover); }}
+    .results-empty {{ padding: 52px 20px; text-align: center; }}
+    .results-empty strong {{ display: block; font: 750 1.3rem/1 var(--display); letter-spacing: .05em; text-transform: uppercase; }}
+    .results-empty span {{ display: block; margin-top: 10px; color: var(--muted); font: .68rem/1.5 var(--mono); }}
+    .empty-static {{ padding: 42px 20px; color: var(--muted); text-align: center; font-family: var(--mono); }}
+    .more-results {{ width: 100%; min-height: 44px; border: 0; border-top: 1px solid var(--line); background: rgba(0,0,0,.12); color: var(--copy); font: .65rem/1 var(--mono); cursor: pointer; }}
+    .more-results:hover {{ color: var(--signal); }}
+    .hidden {{ display: none !important; }}
+    .footnote {{ display: flex; justify-content: space-between; gap: 20px; margin-top: 16px; color: var(--muted); font: .59rem/1.5 var(--mono); }}
+    @media (max-width: 920px) {{
+      .workspace {{ grid-template-columns: 1fr; }}
+      .signal-rail {{ position: static; grid-template-columns: repeat(2, minmax(0,1fr)); }}
+      .signal-rail .rail-card:last-child {{ grid-column: 1 / -1; }}
+      .command-foot {{ align-items: flex-start; flex-direction: column; }}
+    }}
+    @media (max-width: 650px) {{
+      .shell {{ padding: 0 12px 32px; }}
+      .topbar {{ min-height: 68px; }} .top-meta .snapshot {{ display: none; }}
+      .command-deck {{ margin-top: 16px; }}
+      .command-line {{ min-height: 70px; grid-template-columns: 20px 1fr auto; padding: 0 14px; gap: 8px; }}
+      .command-label {{ padding-left: 14px; }} .keycap {{ display: none; }}
+      .command-foot {{ padding: 11px 14px; }}
+      .quick-queries {{ display: none; }}
+      .signal-rail {{ grid-template-columns: 1fr; }}
+      .signal-rail .rail-card:last-child {{ grid-column: auto; }}
+      .svc-card, .bookmark {{ grid-template-columns: 36px minmax(0,1fr) auto; gap: 10px; padding: 11px; }}
+      .icon, .machine-icon {{ width: 36px; height: 36px; }}
+      .machine-card summary {{ grid-template-columns: 36px minmax(0,1fr) auto auto; padding: 11px; }}
+      .machine-card summary .duplicate {{ display: none; }} .row-chevron {{ display: none; }}
+      .machine-info {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
+      .machine-grid {{ grid-template-columns: 1fr; }}
+      .footnote {{ flex-direction: column; gap: 4px; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      .command-deck::after {{ animation: none; display: none; }}
+      * {{ scroll-behavior: auto !important; }}
+    }}
   </style>
 </head>
-<body>
-<div class="site-tilt-layer">
-<main class="content-shell packages-dashboard">
-  <header class="content-hero hero">
-    <div class="topline">
-      <div class="brand">
-        <img class="brand-logo" src="assets/simple-dash-logo.svg" alt="Simple Dash" width="280" height="72">
-      </div>
-      <div class="header-actions">
-        <div class="header-stats" aria-label="Summary">
-          <span class="header-stat"><b>{len(data.hosts)}</b><em>hosts</em></span>
-          <span class="header-stat"><b>{services_total}</b><em>services</em></span>
-          <span class="header-stat"><b>{linked_services}</b><em>links</em></span>
-        </div>
-        <div class="meta-card" title="{html.escape(meta_details, quote=True)}"><strong>scan details</strong></div>
-      </div>
+<body data-default-scope="{default_scope}">
+<main class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <img src="assets/favicon.svg" alt="" width="38" height="38">
+      <span class="brand-copy"><strong>Simple Dash</strong><small>Operator command center</small></span>
     </div>
-    <div class="toolbar">
-      <label class="search"><span>⌕</span><input data-filter placeholder="Поиск: сервис, IP, tag, hostname, порт…"></label>
-      <button class="view-btn active" data-view="machines">Machines</button>
-      <button class="view-btn" data-view="subnets">Subnets</button>
-      <button class="view-btn" data-view="groups">Groups</button>
-      <button class="view-btn" data-view="table">Table</button>
-      <a class="chip" href="data.json" target="_blank">data.json</a>
+    <div class="top-meta">
+      <span class="snapshot">Snapshot {html.escape(generated)}</span>
+      <a class="data-link" href="data.json" target="_blank" rel="noreferrer">data.json ↗</a>
     </div>
   </header>
 
-  <section class="content-card packages-index-card dashboard-card"><header class="content-card-header"><h2 class="content-card-title">Dashboard</h2><div class="content-card-actions"><span class="packages-count">Machines / Subnets / Groups / Table</span></div></header><div class="content-card-body">
-  <div id="machine-view">{machine_html}</div>
-  <div id="subnets-view">{subnet_html}</div>
-  <div id="cards-view">{cards_html}{bookmarks_html}</div>
-  <section class="panel" id="table-view">
-    <div class="panel-head"><h2>Network Nodes</h2><span class="muted" id="visible-count">{len(data.hosts)} devices</span></div>
-    <table><thead><tr><th>IP</th><th>Name</th><th>MAC</th><th>Services</th></tr></thead><tbody>{rows_html}</tbody></table>
+  <section class="command-deck" aria-labelledby="command-label">
+    <div class="command-label" id="command-label">Operator command</div>
+    <label class="command-line">
+      <span class="prompt">&gt;</span>
+      <input id="command-input" data-filter autocomplete="off" spellcheck="false" aria-label="Command search"
+             aria-describedby="command-help" placeholder="Find a host, service, port, subnet…">
+      <span class="keycap">⌘ K</span>
+      <button class="clear-command" type="button" data-clear aria-label="Clear command">×</button>
+    </label>
+    <div class="command-foot" id="command-help">
+      <div class="scope-bar" aria-label="Result scope">
+        <button type="button" class="scope {'active' if default_scope == 'attention' else ''}" data-scope="attention" aria-pressed="{str(default_scope == 'attention').lower()}">Attention <b>{attention_result_count}</b></button>
+        <button type="button" class="scope {'active' if default_scope == 'all' else ''}" data-scope="all" aria-pressed="{str(default_scope == 'all').lower()}">All <b>{result_total}</b></button>
+        <button type="button" class="scope" data-scope="machine" aria-pressed="false">Machines <b>{len(data.hosts)}</b></button>
+        <button type="button" class="scope" data-scope="service" aria-pressed="false">Services <b>{services_total}</b></button>
+        <button type="button" class="scope" data-scope="link" aria-pressed="false">Links <b>{len(data.config.bookmarks)}</b></button>
+      </div>
+      <div class="quick-queries">
+        <button type="button" class="quick-query" data-query="status:offline">status:offline</button>
+        <button type="button" class="quick-query" data-query="status:auth">status:auth</button>
+        <button type="button" class="quick-query" data-query="port:443">port:443</button>
+      </div>
+    </div>
   </section>
-  </div></section>
+
+  <div class="workspace">
+    <aside class="signal-rail" aria-label="Network pulse">
+      <section class="rail-card">
+        <h2 class="rail-title">Network pulse</h2>
+        <div class="pulse pulse-{pulse_state}">
+          <div class="pulse-state"><strong>{pulse_label}</strong><small>{len(probes)} probes</small></div>
+          <div class="pulse-stats">
+            <div class="pulse-stat"><b>{offline_count}</b><span>fail</span></div>
+            <div class="pulse-stat"><b>{auth_count}</b><span>auth</span></div>
+            <div class="pulse-stat"><b>{slow_count}</b><span>slow</span></div>
+          </div>
+        </div>
+      </section>
+      <section class="rail-card">
+        <h2 class="rail-title">Subnet signals</h2>
+        <div class="subnet-list">{subnets_html}</div>
+      </section>
+      <section class="rail-card">
+        <h2 class="rail-title">Query language</h2>
+        <div class="syntax">
+          <div><code>type:</code> machine · service · link</div>
+          <div><code>status:</code> online · auth · offline</div>
+          <div><code>subnet:</code> 192.168.140.0/24</div>
+          <div><code>port:</code> 22 · 443 · 8123</div>
+          <div><code>tag:</code> infrastructure · media</div>
+        </div>
+      </section>
+    </aside>
+
+    <section class="results-panel" aria-labelledby="results-title">
+      <header class="results-head">
+        <h1 id="results-title">Command results</h1>
+        <span class="result-count" id="visible-count" role="status" aria-live="polite">0 shown</span>
+      </header>
+      <div class="results-list" id="results-list">{results_html}</div>
+      <div class="results-empty hidden" id="results-empty">
+        <strong>No signal</strong><span>Clear the command or widen the result scope.</span>
+      </div>
+      <button type="button" class="more-results hidden" id="more-results">Load all results</button>
+    </section>
+  </div>
+
+  <footer class="footnote">
+    <span>{len(data.hosts)} machines · {services_total} services · {linked_services} launchable</span>
+    <span title="{html.escape(meta_details, quote=True)}">scan: {html.escape(subnets_text)} · {len(data.ports)} ports</span>
+  </footer>
 </main>
-</div>
 <script>
 (() => {{
-  const input = document.querySelector('[data-filter]');
-  const cards = [...document.querySelectorAll('[data-card]')];
-  const machines = [...document.querySelectorAll('[data-machine]')];
-  const rows = [...document.querySelectorAll('[data-row]')];
+  const input = document.getElementById('command-input');
+  const clearButton = document.querySelector('[data-clear]');
+  const results = [...document.querySelectorAll('#results-list > [data-result]')];
+  const scopeButtons = [...document.querySelectorAll('[data-scope]')];
+  const queryButtons = [...document.querySelectorAll('[data-query]')];
   const counter = document.getElementById('visible-count');
-  const tagButtons = [...document.querySelectorAll('[data-tag]')];
-  const viewButtons = [...document.querySelectorAll('[data-view]')];
-  let activeTag = '';
-  function matchesFilter(el, query) {{
-    const text = (el.dataset.search || '').toLowerCase();
-    const tags = (el.dataset.tags || '').toLowerCase().split(/\\s+/);
-    return text.includes(query) && (!activeTag || tags.includes(activeTag.toLowerCase()) || (el.dataset.group || '').toLowerCase() === activeTag.toLowerCase());
+  const empty = document.getElementById('results-empty');
+  const more = document.getElementById('more-results');
+  const pageSize = 24;
+  let scope = document.body.dataset.defaultScope || 'all';
+  let expanded = false;
+  let activeIndex = -1;
+
+  function setScope(next) {{
+    scope = next;
+    expanded = false;
+    scopeButtons.forEach((button) => {{
+      const active = button.dataset.scope === scope;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }});
   }}
+
+  function queryMatches(result, rawQuery) {{
+    const search = (result.dataset.search || '').toLowerCase();
+    const tags = (result.dataset.tags || '').toLowerCase().split(/\\s+/);
+    const statuses = (result.dataset.status || '').toLowerCase().split(/\\s+/);
+    const tokens = rawQuery.toLowerCase().split(/\\s+/).filter(Boolean);
+    return tokens.every((token) => {{
+      const separator = token.indexOf(':');
+      if (separator < 1) return search.includes(token);
+      const key = token.slice(0, separator);
+      const value = token.slice(separator + 1);
+      if (!value) return true;
+      if (key === 'type' || key === 'kind') return (result.dataset.kind || '') === value.replace(/s$/, '');
+      if (key === 'status') return statuses.includes(value);
+      if (key === 'subnet') return (result.dataset.subnet || search).toLowerCase().includes(value);
+      if (key === 'tag') return tags.includes(value) || (result.dataset.group || '').toLowerCase().includes(value);
+      if (key === 'group') return (result.dataset.group || '').toLowerCase().includes(value);
+      if (key === 'port') return tags.includes(value) || search.includes(':' + value) || search.includes(' ' + value + ' ');
+      return search.includes(token);
+    }});
+  }}
+
+  function scopeMatches(result) {{
+    if (scope === 'all') return true;
+    if (scope === 'attention') return result.dataset.attention === 'true';
+    return result.dataset.kind === scope;
+  }}
+
   function applyFilter() {{
-    const query = (input?.value || '').trim().toLowerCase();
-    let visibleRows = 0;
-    cards.forEach((card) => {{
-      card.classList.toggle('hidden', !matchesFilter(card, query));
+    const query = input.value.trim();
+    let matched = 0;
+    let shown = 0;
+    results.forEach((result) => {{
+      const matches = scopeMatches(result) && queryMatches(result, query);
+      if (matches) matched += 1;
+      const capped = scope === 'all' && !query && !expanded && shown >= pageSize;
+      const visible = matches && !capped;
+      result.classList.toggle('hidden', !visible);
+      result.classList.remove('selected');
+      if (visible) shown += 1;
     }});
-    machines.forEach((machine) => {{
-      const machineMatches = matchesFilter(machine, query);
-      const visibleServices = [...machine.querySelectorAll('[data-card]')].some((card) => !card.classList.contains('hidden'));
-      machine.classList.toggle('hidden', !(machineMatches || visibleServices));
-    }});
-    document.querySelectorAll('.machine-section,.subnet-block,.group').forEach((section) => {{
-      const sectionText = (section.dataset.search || '').toLowerCase();
-      const visibleCards = [...section.querySelectorAll('[data-card],[data-machine]')].some((card) => !card.classList.contains('hidden'));
-      section.classList.toggle('hidden', !visibleCards && !sectionText.includes(query));
-    }});
-    rows.forEach((row) => {{
-      const ok = (row.dataset.search || '').toLowerCase().includes(query);
-      row.style.display = ok ? '' : 'none';
-      if (ok) visibleRows += 1;
-    }});
-    if (counter) counter.textContent = `${{visibleRows}} devices`;
+    activeIndex = -1;
+    counter.textContent = shown + (matched > shown ? ' / ' + matched : '') + ' shown';
+    empty.classList.toggle('hidden', shown !== 0);
+    more.classList.toggle('hidden', !(matched > shown));
   }}
-  input?.addEventListener('input', applyFilter);
-  tagButtons.forEach((btn) => btn.addEventListener('click', () => {{
-    tagButtons.forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    activeTag = btn.dataset.tag || '';
+
+  function visibleResults() {{
+    return results.filter((result) => !result.classList.contains('hidden'));
+  }}
+
+  function setActive(index) {{
+    const visible = visibleResults();
+    if (!visible.length) return;
+    activeIndex = Math.max(0, Math.min(index, visible.length - 1));
+    results.forEach((result) => result.classList.remove('selected'));
+    const active = visible[activeIndex];
+    active.classList.add('selected');
+    active.scrollIntoView({{ block: 'nearest' }});
+  }}
+
+  input.addEventListener('input', () => {{
+    if (input.value.trim() && scope === 'attention') setScope('all');
+    expanded = false;
+    applyFilter();
+  }});
+  clearButton.addEventListener('click', () => {{
+    input.value = '';
+    setScope(document.body.dataset.defaultScope || 'all');
+    applyFilter();
+    input.focus();
+  }});
+  scopeButtons.forEach((button) => button.addEventListener('click', () => {{
+    setScope(button.dataset.scope || 'all');
     applyFilter();
   }}));
-  viewButtons.forEach((btn) => btn.addEventListener('click', () => {{
-    viewButtons.forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    document.body.classList.toggle('table-mode', btn.dataset.view === 'table');
-    document.body.classList.toggle('groups-mode', btn.dataset.view === 'groups');
-    document.body.classList.toggle('subnets-mode', btn.dataset.view === 'subnets');
+  queryButtons.forEach((button) => button.addEventListener('click', () => {{
+    input.value = button.dataset.query || '';
+    setScope('all');
+    applyFilter();
+    input.focus();
   }}));
+  more.addEventListener('click', () => {{
+    expanded = true;
+    applyFilter();
+  }});
+  results.forEach((result) => {{
+    result.addEventListener('mouseenter', () => {{
+      const index = visibleResults().indexOf(result);
+      if (index >= 0) setActive(index);
+    }});
+    result.addEventListener('focusin', () => {{
+      const index = visibleResults().indexOf(result);
+      if (index >= 0) setActive(index);
+    }});
+  }});
+  document.addEventListener('keydown', (event) => {{
+    const commandKey = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+    if (commandKey || (event.key === '/' && document.activeElement !== input)) {{
+      event.preventDefault();
+      input.focus();
+      input.select();
+      return;
+    }}
+    if (document.activeElement !== input) return;
+    if (event.key === 'ArrowDown') {{
+      event.preventDefault();
+      setActive(activeIndex + 1);
+    }} else if (event.key === 'ArrowUp') {{
+      event.preventDefault();
+      setActive(activeIndex <= 0 ? 0 : activeIndex - 1);
+    }} else if (event.key === 'Enter') {{
+      const visible = visibleResults();
+      const active = visible[activeIndex >= 0 ? activeIndex : 0];
+      const target = active?.matches('a') ? active : active?.querySelector('summary, a, [tabindex]');
+      if (target) target.click();
+    }} else if (event.key === 'Escape') {{
+      input.value = '';
+      setScope(document.body.dataset.defaultScope || 'all');
+      applyFilter();
+    }}
+  }});
+
+  setScope(scope);
+  applyFilter();
 }})();
 </script>
 </body>

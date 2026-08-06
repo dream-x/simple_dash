@@ -22,11 +22,27 @@
 - service fingerprinting: HTTP status, `<title>`, `Server`/`X-Powered-By`, TCP banner, reverse DNS, NetBIOS;
 - known-app detection: Home Assistant, Grafana, Prometheus, Portainer, Proxmox, OpenWrt, MikroTik, TrueNAS, Jellyfin, Plex, Pi-hole, AdGuard, and more;
 - favicons and icons on cards;
-- four views: Machines / Subnets / Groups / Table, with a unified search across all of them;
+- operator-first command center with attention, machine, service, and link scopes plus structured search;
 - duplicate groups: tag one physical device that lives on multiple IPs in different VLANs;
 - snapshot of discovered hosts into an editable `dashboard_overrides.json`;
 - watch mode rewrites files only when something actually changed;
 - Docker + healthcheck.
+
+## Command center
+
+The generated dashboard opens on **Attention** when a probe needs review; otherwise it opens on **All**. The left rail summarizes network health and lets you jump to a subnet. Machine rows that need review show an alert count and an amber node indicator; machines expand in place, while service and bookmark rows open their targets directly.
+
+Search accepts free text plus structured tokens:
+
+```text
+type:machine | service | link
+status:online | auth | offline | error | unknown
+subnet:192.168.140.0/24
+port:22 | 443 | 8123
+tag:infrastructure | media
+```
+
+Use the scope buttons to switch result types and the suggested queries for common checks. The unfiltered **All** scope shows the first 24 rows; **Load all results** reveals the rest. Press `/` or `Cmd/Ctrl+K` to focus the command line, `Esc` to clear it, and `Enter` to open the first visible result. The `data.json` link in the header exposes the same generated inventory as JSON.
 
 ---
 
@@ -223,6 +239,8 @@ python3 generate_dashboard.py --profile external --config configs/external.json 
 
 URLs in `services`, `manual_services`, and `bookmarks` are validated: `http://`, `https://`, `mailto:`, `tel:`, and custom `<scheme>://...` links are accepted. Script-capable `javascript:`, `data:`, and `vbscript:` schemes are rejected case-insensitively.
 
+The built-in defaults already cover common ports (22, 80, 443, 3000, 5000, 8000, 8080, 8123, 8443, 9000, 9090), so `services` only needs entries you want to add, rename, or regroup — the shipped `dashboard_config.json` is a minimal example.
+
 `duplicates` mark one physical device with multiple IPs — cards show a `duplicate: <name>` badge.
 
 ### Snapshot
@@ -241,14 +259,15 @@ Creates/updates the active overlay (`dashboard_overrides.json`, or `dashboard_ov
 
 ---
 
-## Views
+## Result scopes
 
-- **Machines** (default) — each physical host as its own block, click to expand hostname/IP/MAC/ports/services;
-- **Subnets** — subnet blocks with hosts inside;
-- **Groups** — Homer-style by category (Infrastructure, Web, Apps, Monitoring, etc.);
-- **Table** — detailed table for diagnostics.
+- **Attention** — probes and machines that need review: failures, auth walls, slow responses; the dashboard opens here whenever something needs a look;
+- **All** — machines, services, and links in one list;
+- **Machines** — each physical host as an expandable row with hostname, IP, MAC, ports, and services;
+- **Services** — every discovered and manual service as a launchable row;
+- **Links** — bookmarks from the config.
 
-Search works across all views: IP, hostname, MAC, port, service, fingerprint, group, duplicate group.
+Search works in every scope: IP, hostname, MAC, port, service, fingerprint, group, duplicate group — plus the structured tokens from the Command center section.
 
 ---
 

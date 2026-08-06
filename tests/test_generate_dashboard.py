@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import sys
 import tempfile
@@ -516,6 +517,83 @@ class TestBuildConfigFromDict(unittest.TestCase):
         self.assertEqual(cfg.host_names["192.168.1.1"], "Router")
         self.assertIn("192.168.1.1", cfg.host_services)
         self.assertEqual(cfg.host_services["192.168.1.1"][80].name, "Router UI")
+
+
+class TestRenderCommandCenter(unittest.TestCase):
+    def test_renders_operator_scopes_and_structured_result_metadata(self):
+        config = gd.build_config_from_dict(
+            {
+                "services": [
+                    {
+                        "port": 443,
+                        "name": "Admin",
+                        "protocol": "https",
+                        "group": "Infrastructure",
+                        "tags": ["admin"],
+                    }
+                ],
+                "bookmarks": [
+                    {
+                        "name": "Runbook",
+                        "url": "https://docs.example.test/runbook",
+                        "group": "Operations",
+                    }
+                ],
+            },
+            "test",
+        )
+        data = gd.DashboardData(
+            subnets=[ipaddress.ip_network("192.168.1.0/24")],
+            ports=[443],
+            config=config,
+            hosts=[
+                gd.Host(
+                    ip="192.168.1.10",
+                    hostname="gateway",
+                    mac="aa:bb:cc:dd:ee:ff",
+                    open_ports=(443,),
+                    probes={
+                        443: gd.ProbeResult(
+                            status="auth",
+                            latency_ms=12,
+                            http_status=401,
+                            protocol="https",
+                        )
+                    },
+                )
+            ],
+            manual_status={},
+        )
+
+        rendered = gd.render(data)
+
+        self.assertIn("<title>Simple Dash — Command Center</title>", rendered)
+        self.assertIn('aria-label="Command search"', rendered)
+        self.assertIn('data-scope="attention"', rendered)
+        self.assertIn("Attention <b>2</b>", rendered)
+        self.assertIn('<span class="status status-attention">1 alert</span>', rendered)
+        self.assertIn("All <b>3</b>", rendered)
+        self.assertIn('data-kind="machine"', rendered)
+        self.assertIn('data-kind="service"', rendered)
+        self.assertIn('data-kind="link"', rendered)
+        self.assertIn('data-tags="admin 443 ', rendered)
+        self.assertIn('data-tags="192.168.1.0/24 online 443"', rendered)
+        self.assertIn('data-status="auth"', rendered)
+
+
+class TestNeedsAttention(unittest.TestCase):
+    def test_no_probe_is_calm(self):
+        self.assertFalse(gd.needs_attention(None))
+
+    def test_fast_online_probe_is_calm(self):
+        self.assertFalse(gd.needs_attention(gd.ProbeResult(status="online", latency_ms=20)))
+
+    def test_bad_statuses_need_attention(self):
+        for status in ("offline", "error", "auth"):
+            self.assertTrue(gd.needs_attention(gd.ProbeResult(status=status)))
+
+    def test_slow_probe_needs_attention(self):
+        self.assertTrue(gd.needs_attention(gd.ProbeResult(status="online", latency_ms=gd.SLOW_LATENCY_MS)))
 
 
 class TestRunWatchBackoff(unittest.TestCase):

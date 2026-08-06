@@ -49,7 +49,7 @@ Unit tests live in `tests/` and use stdlib `unittest` (no extra deps). `just tes
 2. **Host discovery** (`discover_host_ips`, `arp_table_ips`, `icmp_probe`): controlled by `--host-discovery none|arp|icmp|arp,icmp`. Adds machines that have no scanned open ports. **No ping is shown as a service status** — discovery probes are not surfaced in UI.
 3. **Port scanning** (`scan_hosts`, `scan_host`, `check_port_latency`): asyncio TCP-connect with two semaphores — per-host (`--concurrency`) and global (`--port-concurrency`). Lower these if a router gets noisy.
 4. **Service fingerprinting** (`probe_service`, `probe_http`, `probe_banner`, `detect_app`): HTTP status/title/`Server`/`X-Powered-By` headers, TCP banner, reverse DNS, NetBIOS. Maps signatures to known apps (Home Assistant, Grafana, Plex, etc.).
-5. **Rendering** (`render`, `render_machine_sections`, `render_subnet_sections`, `collect_cards`, `dashboard_json`): emits self-contained HTML with inline CSS/JS plus `data.json`. Four UI modes — Machines (default), Subnets, Groups, Table — are all generated in one pass; the front-end JS toggles them client-side.
+5. **Rendering** (`render`, `machine_card`, `collect_cards`, `collect_bookmarks`, `dashboard_json`): emits a self-contained command-center HTML page with inline CSS/JS plus `data.json`. Machine, service, and bookmark rows are rendered into one flat result list; the front-end JS filters it client-side by scope (attention / all / machine / service / link) and structured search tokens (`type:`, `status:`, `subnet:`, `port:`, `tag:`). "Attention" (`needs_attention`) means a failing/auth probe or latency ≥ `SLOW_LATENCY_MS`.
 
 ### State and idempotency
 
