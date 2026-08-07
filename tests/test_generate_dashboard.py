@@ -581,6 +581,60 @@ class TestRenderCommandCenter(unittest.TestCase):
         self.assertIn('data-status="auth"', rendered)
 
 
+class TestDuplicatedManualIds(unittest.TestCase):
+    def _data(self, manual, open_ports):
+        config = gd.build_config_from_dict({"manual_services": manual}, "test")
+        host = gd.Host(ip="192.168.1.10", hostname="nas", mac="", open_ports=open_ports, probes={})
+        data = gd.DashboardData(subnets=[], ports=[], config=config, hosts=[host], manual_status={})
+        return config, data
+
+    def test_manual_on_discovered_port_is_duplicate(self):
+        config, data = self._data([{"name": "Web", "url": "http://192.168.1.10"}], (80,))
+        self.assertEqual(gd.duplicated_manual_ids(data), {config.manual_services[0].id})
+
+    def test_manual_on_closed_port_stays(self):
+        config, data = self._data([{"name": "Web", "url": "http://192.168.1.10:9999"}], (80,))
+        self.assertEqual(gd.duplicated_manual_ids(data), set())
+
+    def test_manual_matches_by_hostname_and_explicit_port(self):
+        config, data = self._data([{"name": "Admin", "url": "https://nas:8443/admin"}], (8443,))
+        self.assertEqual(gd.duplicated_manual_ids(data), {config.manual_services[0].id})
+
+    def test_external_url_not_duplicate(self):
+        config, data = self._data([{"name": "GitHub", "url": "https://github.com"}], (443,))
+        self.assertEqual(gd.duplicated_manual_ids(data), set())
+
+
+class TestRenderManualDedup(unittest.TestCase):
+    def test_manual_duplicate_of_discovered_port_renders_once(self):
+        config = gd.build_config_from_dict(
+            {"manual_services": [{"name": "Gateway UI", "url": "https://192.168.1.10", "group": "Infrastructure"}]},
+            "test",
+        )
+        data = gd.DashboardData(
+            subnets=[ipaddress.ip_network("192.168.1.0/24")],
+            ports=[443],
+            config=config,
+            hosts=[
+                gd.Host(
+                    ip="192.168.1.10",
+                    hostname="gateway",
+                    mac="",
+                    open_ports=(443,),
+                    probes={443: gd.ProbeResult(status="online", latency_ms=5, protocol="https")},
+                )
+            ],
+            manual_status={},
+        )
+
+        rendered = gd.render(data)
+
+        # One discovered service: one flat row + one copy inside the machine grid.
+        self.assertEqual(rendered.count('data-kind="service"'), 2)
+        self.assertNotIn("Gateway UI", rendered)
+        self.assertIn("Services <b>1</b>", rendered)
+
+
 class TestNeedsAttention(unittest.TestCase):
     def test_no_probe_is_calm(self):
         self.assertFalse(gd.needs_attention(None))

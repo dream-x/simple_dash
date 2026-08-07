@@ -1315,9 +1315,11 @@ def url_hostname(url: str) -> str:
     return (urlparse(url).hostname or "").strip().lower()
 
 
-def collect_cards(data: DashboardData) -> dict[str, list[str]]:
+def collect_cards(data: DashboardData, skip_manual: set[str] | frozenset[str] = frozenset()) -> dict[str, list[str]]:
     cards: dict[str, list[str]] = {}
     for item in data.config.manual_services:
+        if item.id in skip_manual:
+            continue
         cards.setdefault(item.group, []).append(manual_service_card(item, data.manual_status.get(item.id)))
 
     for host in data.hosts:
@@ -1372,6 +1374,33 @@ def match_manual_services(data: DashboardData) -> tuple[dict[str, list[ManualSer
         else:
             unmatched_manual.append(item)
     return manual_by_host, unmatched_manual
+
+
+def duplicated_manual_ids(data: DashboardData) -> set[str]:
+    """Manual services whose URL hits a discovered open port.
+
+    The discovered card already represents them with live probe data, so the
+    manual row is suppressed; it reappears as soon as the port stops answering.
+    """
+    host_by_name: dict[str, Host] = {}
+    for host in data.hosts:
+        host_by_name[host.ip.lower()] = host
+        if host.hostname and host.hostname != "Unknown device":
+            host_by_name[host.hostname.lower()] = host
+    duplicated: set[str] = set()
+    for item in data.config.manual_services:
+        parsed = urlparse(item.url)
+        host = host_by_name.get((parsed.hostname or "").lower())
+        if not host:
+            continue
+        try:
+            port = parsed.port
+        except ValueError:
+            continue
+        port = port or {"http": 80, "https": 443}.get(parsed.scheme.lower())
+        if port in host.open_ports:
+            duplicated.add(item.id)
+    return duplicated
 
 
 def machine_card(data: DashboardData, host: Host, manual_items: list[ManualService] | None = None) -> str:
@@ -1454,14 +1483,18 @@ def render(data: DashboardData) -> str:
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     subnets_text = ", ".join(str(subnet) for subnet in data.subnets)
     ports_text = ", ".join(map(str, data.ports))
-    services_total = sum(len(host.open_ports) for host in data.hosts) + len(data.config.manual_services)
-    linked_services = len(data.config.manual_services) + sum(
+    hidden_manual = duplicated_manual_ids(data)
+    visible_manual = [item for item in data.config.manual_services if item.id not in hidden_manual]
+    services_total = sum(len(host.open_ports) for host in data.hosts) + len(visible_manual)
+    linked_services = len(visible_manual) + sum(
         1
         for host in data.hosts
         for port in host.open_ports
         if service_url(host.ip, service_for_host(host.ip, host.mac, port, data.config), host.probes.get(port))
     )
-    probes = [probe for host in data.hosts for probe in host.probes.values()] + list(data.manual_status.values())
+    probes = [probe for host in data.hosts for probe in host.probes.values()] + [
+        probe for item_id, probe in data.manual_status.items() if item_id not in hidden_manual
+    ]
     offline_count = sum(status_label(probe) in {"offline", "error"} for probe in probes)
     auth_count = sum(status_label(probe) == "auth" for probe in probes)
     slow_count = sum(probe.latency_ms is not None and probe.latency_ms >= SLOW_LATENCY_MS for probe in probes)
@@ -1474,6 +1507,10 @@ def render(data: DashboardData) -> str:
         pulse_state, pulse_label = "nominal", "Nominal"
 
     manual_by_host, _ = match_manual_services(data)
+    manual_by_host = {
+        ip: [item for item in items if item.id not in hidden_manual]
+        for ip, items in manual_by_host.items()
+    }
     machine_attention_count = 0
     for host in data.hosts:
         host_probes = list(host.probes.values()) + [
@@ -1483,7 +1520,7 @@ def render(data: DashboardData) -> str:
             machine_attention_count += 1
     attention_result_count = attention_count + machine_attention_count
     machine_results = "".join(machine_card(data, host, manual_by_host.get(host.ip, [])) for host in data.hosts)
-    cards_by_group = collect_cards(data)
+    cards_by_group = collect_cards(data, hidden_manual)
     service_results = "".join(
         card
         for group in group_order(data.config, cards_by_group)

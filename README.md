@@ -258,6 +258,8 @@ URLs in `services`, `manual_services`, and `bookmarks` are validated: `http://`,
 
 The built-in defaults already cover common ports (22, 80, 443, 3000, 5000, 8000, 8080, 8123, 8443, 9000, 9090), so `services` only needs entries you want to add, rename, or regroup — the shipped `dashboard_config.json` is a minimal example.
 
+Manual services and auto-discovery never duplicate each other: when a `manual_services` URL points at a host and port the scan already found open, only the discovered row is shown (with live probe data). If the port stops answering, the manual row comes back and shows the outage.
+
 `duplicates` mark one physical device with multiple IPs — cards show a `duplicate: <name>` badge.
 
 ### Snapshot
