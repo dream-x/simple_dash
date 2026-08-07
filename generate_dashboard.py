@@ -2154,7 +2154,9 @@ def run_watch(args: argparse.Namespace) -> None:
             else:
                 print(f"No changes: {len(data.hosts)} host(s), {discovered_total} discovered. Output was not rewritten", flush=True)
             interval = nominal_interval
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
+            # SystemExit included: a config edited into a bad state mid-watch
+            # must back off and retry, not kill the watcher.
             interval = min(backoff_cap, max(nominal_interval, interval * 2))
             print(f"Scan failed: {exc}. Retrying in {interval}s", flush=True)
         time.sleep(interval)

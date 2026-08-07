@@ -641,6 +641,27 @@ class TestRunWatchBackoff(unittest.TestCase):
         # 1st failure → 20, 2nd → 40, 3rd → 80, 4th success → reset to 10, 5th failure → 20.
         self.assertEqual(sleeps, [20, 40, 80, 10, 20])
 
+    def test_config_error_backs_off_instead_of_exiting(self):
+        # A broken config raises SystemExit inside the scan; the watcher must
+        # keep retrying with backoff, not die.
+        sleeps: list[int] = []
+
+        def fake_scan(args):
+            raise SystemExit("Bad protocol for port 22")
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 3:
+                raise StopIteration
+
+        args = mock.Mock(output=self.out, watch_interval=10)
+        with mock.patch.object(gd, "scan_dashboard", fake_scan), \
+             mock.patch.object(gd.time, "sleep", fake_sleep):
+            with self.assertRaises(StopIteration):
+                gd.run_watch(args)
+
+        self.assertEqual(sleeps, [20, 40, 80])
+
     def test_backoff_capped(self):
         sleeps: list[int] = []
         call = {"n": 0}
