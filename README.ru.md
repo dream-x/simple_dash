@@ -8,6 +8,7 @@
 ![No backend](https://img.shields.io/badge/backend-none-7cc7ff)
 ![Docker](https://img.shields.io/badge/docker-ready-2496ed)
 ![Python](https://img.shields.io/badge/python-3.12%2B-ffd166)
+[![Release](https://img.shields.io/github/v/release/dream-x/simple_dash)](https://github.com/dream-x/simple_dash/releases)
 
 > ⚠️ Дашборд показывает топологию сети (IP, MAC, hostnames, баннеры) **без аутентификации**. Используйте только во внутренней сети — не пробрасывайте 8080 за NAT и не вешайте на публичный IP.
 
@@ -47,6 +48,22 @@ Scope-кнопки переключают тип результата, гото�
 ---
 
 ## Быстрый старт
+
+### Готовый Docker-образ (быстрее всего)
+
+Мультиарх-образы (amd64/arm64) публикуются в GHCR на каждый релиз:
+
+```bash
+docker run -d --name simple-dash \
+  -p 8080:8080 \
+  -e SUBNETS="192.168.1.0/24" \
+  -v "$PWD/data:/data" \
+  ghcr.io/dream-x/simple_dash:latest
+```
+
+Откройте http://localhost:8080 — контейнер пересканирует `SUBNETS` каждые 60 секунд. Конфиг живёт в `./data/`: `dashboard_config.json` и `ports_catalog.json` копируются туда при первом запуске; правьте их — следующий скан подхватит изменения. Версию можно зафиксировать: `ghcr.io/dream-x/simple_dash:1.0.0`. На Linux добавьте `--network host`, если нужен `HOST_DISCOVERY=arp` для машин без открытых портов (bridge-сеть скрывает ARP-таблицу LAN; TCP-скан портов работает в любом режиме).
+
+### Из исходников
 
 ```bash
 brew install just
@@ -273,7 +290,13 @@ PORTS="8000-9000" just snapshot-host 192.168.1.152
 
 ## Docker
 
-`docker-compose.yml` берёт значения из `.env` через `${VAR:-default}`.
+Готовые образы лежат в `ghcr.io/dream-x/simple_dash` (`latest` плюс semver-теги вида `1`, `1.0`, `1.0.0` — однострочник `docker run` есть в «Быстром старте»):
+
+```bash
+docker pull ghcr.io/dream-x/simple_dash:latest
+```
+
+`docker-compose.yml` собирает образ локально и берёт значения из `.env` через `${VAR:-default}`. Чтобы запускать опубликованный образ, замените `build: .` на `image: ghcr.io/dream-x/simple_dash:latest`.
 
 ```bash
 just docker-up       # build + up -d

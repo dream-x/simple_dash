@@ -34,4 +34,6 @@ data/
 # Logs / temp
 *.log
 *.tmp
-.claude/
+
+# Claude Code: share project config/skills, keep per-user local settings out
+.claude/settings.local.json

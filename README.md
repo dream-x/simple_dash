@@ -8,6 +8,7 @@
 ![No backend](https://img.shields.io/badge/backend-none-7cc7ff)
 ![Docker](https://img.shields.io/badge/docker-ready-2496ed)
 ![Python](https://img.shields.io/badge/python-3.12%2B-ffd166)
+[![Release](https://img.shields.io/github/v/release/dream-x/simple_dash)](https://github.com/dream-x/simple_dash/releases)
 
 > ⚠️ The dashboard exposes network topology (IPs, MACs, hostnames, banners) **without authentication**. Use it inside the LAN only — do not forward port 8080 through NAT and do not bind it to a public IP.
 
@@ -47,6 +48,22 @@ Use the scope buttons to switch result types and the suggested queries for commo
 ---
 
 ## Quick start
+
+### Prebuilt Docker image (fastest)
+
+Multi-arch images (amd64/arm64) are published to GHCR on every release:
+
+```bash
+docker run -d --name simple-dash \
+  -p 8080:8080 \
+  -e SUBNETS="192.168.1.0/24" \
+  -v "$PWD/data:/data" \
+  ghcr.io/dream-x/simple_dash:latest
+```
+
+Open http://localhost:8080 — the container re-scans `SUBNETS` every 60 seconds. Config lives in `./data/`: `dashboard_config.json` and `ports_catalog.json` are seeded there on first run; edit them and the next scan picks the changes up. Pin a version with `ghcr.io/dream-x/simple_dash:1.0.0`. On Linux, add `--network host` if you want `HOST_DISCOVERY=arp` to see machines without open ports (bridge networking hides the LAN ARP table; the TCP port scan works either way).
+
+### From source
 
 ```bash
 brew install just
@@ -273,7 +290,13 @@ Search works in every scope: IP, hostname, MAC, port, service, fingerprint, grou
 
 ## Docker
 
-`docker-compose.yml` reads values from `.env` via `${VAR:-default}`.
+Prebuilt images live at `ghcr.io/dream-x/simple_dash` (`latest`, plus `1`, `1.0`, `1.0.0`-style semver tags — see the Quick start for a `docker run` one-liner):
+
+```bash
+docker pull ghcr.io/dream-x/simple_dash:latest
+```
+
+`docker-compose.yml` builds the image locally and reads values from `.env` via `${VAR:-default}`. To run the published image instead, replace `build: .` with `image: ghcr.io/dream-x/simple_dash:latest`.
 
 ```bash
 just docker-up       # build + up -d
